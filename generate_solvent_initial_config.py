@@ -128,6 +128,16 @@ def remove_net_linear_momentum(sites: List[Site]) -> None:
         site.velocity_ang_fs[2] -= vcm[2]
 
 
+def center_of_mass_momentum(sites: List[Site]) -> Tuple[float, float, float]:
+    px = py = pz = 0.0
+    for site in sites:
+        vx, vy, vz = site.velocity_ang_fs
+        px += site.mass_amu * vx
+        py += site.mass_amu * vy
+        pz += site.mass_amu * vz
+    return px, py, pz
+
+
 def kinetic_energy_kcal_mol(sites: List[Site]) -> float:
     kinetic_internal = 0.0
     for site in sites:
@@ -240,8 +250,38 @@ def compute_ahb_potential_and_derivatives(r_ah: float, r_ab: float) -> Tuple[flo
     return potential, dV_dr, dV_drab
 
 
+def wall_potential_and_dUdr(
+    r: float, wall_radius_angstrom: float, wall_k_kcal_mol_ang2: float, wall_width_angstrom: float
+) -> Tuple[float, float]:
+    if r <= wall_radius_angstrom:
+        return 0.0, 0.0
+
+    dr = r - wall_radius_angstrom
+    base_u = 0.5 * wall_k_kcal_mol_ang2 * dr * dr
+
+    if wall_width_angstrom <= 0.0:
+        return base_u, wall_k_kcal_mol_ang2 * dr
+
+    if dr >= wall_width_angstrom:
+        return base_u, wall_k_kcal_mol_ang2 * dr
+
+    x = dr / wall_width_angstrom
+    # Quintic smoothstep: s(0)=0, s(1)=1, s'(0)=s'(1)=0
+    s = x * x * x * (10.0 - 15.0 * x + 6.0 * x * x)
+    ds_dx = 30.0 * x * x * (x - 1.0) * (x - 1.0)
+    ds_dr = ds_dx / wall_width_angstrom
+
+    u = base_u * s
+    dU_dr = wall_k_kcal_mol_ang2 * dr * s + base_u * ds_dr
+    return u, dU_dr
+
+
 def compute_forces_and_potential(
-    sites: List[Site], n_solvent_molecules: int
+    sites: List[Site],
+    n_solvent_molecules: int,
+    wall_radius_angstrom: float,
+    wall_k_kcal_mol_ang2: float,
+    wall_width_angstrom: float,
 ) -> Tuple[List[List[float]], float, float, float, float, float, float]:
     forces = [[0.0, 0.0, 0.0] for _ in sites]
     potential = 0.0
@@ -341,6 +381,29 @@ def compute_forces_and_potential(
             f_b = -dV_dR * v_ab_u[k]
             forces[idx_b][k] += f_b
             forces[idx_a][k] -= f_b
+
+    # Smooth spherical confining wall centered at origin.
+    for i, site in enumerate(sites):
+        x, y, z = site.position_angstrom
+        r = math.sqrt(x * x + y * y + z * z)
+        if r < 1e-12:
+            continue
+        u_wall, dU_dr = wall_potential_and_dUdr(
+            r=r,
+            wall_radius_angstrom=wall_radius_angstrom,
+            wall_k_kcal_mol_ang2=wall_k_kcal_mol_ang2,
+            wall_width_angstrom=wall_width_angstrom,
+        )
+        if u_wall == 0.0 and dU_dr == 0.0:
+            continue
+        potential += u_wall
+        inv_r = 1.0 / r
+        fx = -dU_dr * x * inv_r
+        fy = -dU_dr * y * inv_r
+        fz = -dU_dr * z * inv_r
+        forces[i][0] += fx
+        forces[i][1] += fy
+        forces[i][2] += fz
 
     return forces, potential, q_a, q_h, q_b, f_pol, r_ah
 
@@ -554,6 +617,7 @@ def generate_configuration(
     remove_net_linear_momentum(sites)
     enforce_solvent_bond_constraints(sites, n_molecules, c1_c2_distance_angstrom)
     enforce_solvent_velocity_constraints(sites, n_molecules)
+    remove_net_linear_momentum(sites)
     return sites
 
 
@@ -581,13 +645,18 @@ def run_nve_md(
     dt_fs: float,
     write_frequency: int,
     solvent_bond_distance: float,
+    wall_radius_angstrom: float,
+    wall_k_kcal_mol_ang2: float,
+    wall_width_angstrom: float,
     trajectory_path: Path,
     energy_log_path: Path,
 ) -> None:
     trajectory_path.write_text("", encoding="utf-8")
     energy_log_path.write_text("step time_fs KE_kcal_mol PE_kcal_mol TE_kcal_mol T_K Q_A Q_H Q_B f_pol r_AH\n", encoding="utf-8")
 
-    forces, potential, q_a, q_h, q_b, f_pol, r_ah = compute_forces_and_potential(sites, n_solvent_molecules)
+    forces, potential, q_a, q_h, q_b, f_pol, r_ah = compute_forces_and_potential(
+        sites, n_solvent_molecules, wall_radius_angstrom, wall_k_kcal_mol_ang2, wall_width_angstrom
+    )
 
     for step in range(steps + 1):
         kinetic = kinetic_energy_kcal_mol(sites)
@@ -630,7 +699,9 @@ def run_nve_md(
 
         enforce_solvent_bond_constraints(sites, n_solvent_molecules, solvent_bond_distance)
 
-        new_forces, potential, q_a, q_h, q_b, f_pol, r_ah = compute_forces_and_potential(sites, n_solvent_molecules)
+        new_forces, potential, q_a, q_h, q_b, f_pol, r_ah = compute_forces_and_potential(
+            sites, n_solvent_molecules, wall_radius_angstrom, wall_k_kcal_mol_ang2, wall_width_angstrom
+        )
 
         for idx, site in enumerate(sites):
             inv_mass = 1.0 / site.mass_amu
@@ -642,6 +713,7 @@ def run_nve_md(
             site.velocity_ang_fs[2] += 0.5 * dt_fs * az
 
         enforce_solvent_velocity_constraints(sites, n_solvent_molecules)
+        remove_net_linear_momentum(sites)
 
         forces = new_forces
 
@@ -652,7 +724,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--n-molecules", type=int, default=7)
     parser.add_argument("--temperature", type=float, default=50.0, help="Kelvin")
-    parser.add_argument("--radius", type=float, default=7.0, help="Angstrom")
+    parser.add_argument(
+        "--radius",
+        type=float,
+        default=5.0,
+        help=(
+            "Angstrom placement radius from origin for random initialization. "
+            "Default 5.0 is tuned for default 7 solvent molecules; consider increasing for larger systems."
+        ),
+    )
     parser.add_argument("--bond-distance", type=float, default=1.7, help="Angstrom (solvent C1-C2)")
     parser.add_argument("--min-distance", type=float, default=3.0, help="Angstrom")
     parser.add_argument("--seed", type=int, default=20260218)
@@ -660,6 +740,30 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--steps", type=int, default=1000)
     parser.add_argument("--dt-fs", type=float, default=1.0)
     parser.add_argument("--write-frequency", type=int, default=100)
+    parser.add_argument(
+        "--wall-radius",
+        type=float,
+        default=None,
+        help=(
+            "Angstrom radius R0 from origin where smooth confining wall begins. "
+            "If omitted, defaults to --radius + 2.0."
+        ),
+    )
+    parser.add_argument(
+        "--wall-k",
+        type=float,
+        default=25.0,
+        help="Wall force constant in kcal/mol/Angstrom^2 for r > R0 (default: 25.0).",
+    )
+    parser.add_argument(
+        "--wall-width",
+        type=float,
+        default=0.5,
+        help=(
+            "Angstrom smooth turn-on width from R0 to R0+width using quintic smoothstep "
+            "(default: 0.5). Set 0 for unsmoothed harmonic onset."
+        ),
+    )
 
     parser.add_argument("--initial-output", type=Path, default=Path("solvent_initial.xyz"))
     parser.add_argument("--trajectory", type=Path, default=Path("solvent_nve.xyz"))
@@ -669,6 +773,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    wall_radius = args.wall_radius if args.wall_radius is not None else args.radius + 2.0
 
     sites = generate_configuration(
         n_molecules=args.n_molecules,
@@ -680,8 +785,11 @@ def main() -> None:
     )
 
     initial_ke = kinetic_energy_kcal_mol(sites)
-    _, initial_pe, q_a_i, q_h_i, q_b_i, f_i, r_i = compute_forces_and_potential(sites, args.n_molecules)
+    _, initial_pe, q_a_i, q_h_i, q_b_i, f_i, r_i = compute_forces_and_potential(
+        sites, args.n_molecules, wall_radius, args.wall_k, args.wall_width
+    )
     initial_temp = instantaneous_temperature(sites)
+    initial_com_p = center_of_mass_momentum(sites)
 
     write_initial_xyz(
         args.initial_output,
@@ -701,24 +809,42 @@ def main() -> None:
         dt_fs=args.dt_fs,
         write_frequency=args.write_frequency,
         solvent_bond_distance=args.bond_distance,
+        wall_radius_angstrom=wall_radius,
+        wall_k_kcal_mol_ang2=args.wall_k,
+        wall_width_angstrom=args.wall_width,
         trajectory_path=args.trajectory,
         energy_log_path=args.energy_log,
     )
 
     final_ke = kinetic_energy_kcal_mol(sites)
-    _, final_pe, q_a_f, q_h_f, q_b_f, f_f, r_f = compute_forces_and_potential(sites, args.n_molecules)
+    _, final_pe, q_a_f, q_h_f, q_b_f, f_f, r_f = compute_forces_and_potential(
+        sites, args.n_molecules, wall_radius, args.wall_k, args.wall_width
+    )
     final_temp = instantaneous_temperature(sites)
+    final_com_p = center_of_mass_momentum(sites)
 
     print(f"Initial KE: {initial_ke:.6f} kcal/mol")
     print(f"Initial PE: {initial_pe:.6f} kcal/mol")
     print(f"Initial TE: {initial_ke + initial_pe:.6f} kcal/mol")
     print(f"Initial temperature: {initial_temp:.3f} K")
+    print(
+        f"Initial COM momentum (amu*Ang/fs): "
+        f"({initial_com_p[0]:.6e}, {initial_com_p[1]:.6e}, {initial_com_p[2]:.6e})"
+    )
     print(f"Initial charges: Q_A={q_a_i:.6f}, Q_H={q_h_i:.6f}, Q_B={q_b_i:.6f}, f={f_i:.6f}, r_AH={r_i:.6f} Å")
     print(f"Final KE: {final_ke:.6f} kcal/mol")
     print(f"Final PE: {final_pe:.6f} kcal/mol")
     print(f"Final TE: {final_ke + final_pe:.6f} kcal/mol")
     print(f"Final temperature: {final_temp:.3f} K")
+    print(
+        f"Final COM momentum (amu*Ang/fs): "
+        f"({final_com_p[0]:.6e}, {final_com_p[1]:.6e}, {final_com_p[2]:.6e})"
+    )
     print(f"Final charges: Q_A={q_a_f:.6f}, Q_H={q_h_f:.6f}, Q_B={q_b_f:.6f}, f={f_f:.6f}, r_AH={r_f:.6f} Å")
+    print(
+        f"Smooth wall: R0={wall_radius:.3f} Å, k={args.wall_k:.3f} kcal/mol/Å^2, "
+        f"width={args.wall_width:.3f} Å"
+    )
     print(f"Initial frame written to: {args.initial_output}")
     print(f"Trajectory written to: {args.trajectory}")
     print(f"Energy log written to: {args.energy_log}")
