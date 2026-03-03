@@ -139,6 +139,95 @@ def center_of_mass_momentum(sites: List[Site]) -> Tuple[float, float, float]:
     return px, py, pz
 
 
+def _invert_3x3(m: List[List[float]]) -> Optional[List[List[float]]]:
+    a, b, c = m[0]
+    d, e, f = m[1]
+    g, h, i = m[2]
+
+    det = (
+        a * (e * i - f * h)
+        - b * (d * i - f * g)
+        + c * (d * h - e * g)
+    )
+    if abs(det) < 1e-14:
+        return None
+
+    inv_det = 1.0 / det
+    return [
+        [(e * i - f * h) * inv_det, (c * h - b * i) * inv_det, (b * f - c * e) * inv_det],
+        [(f * g - d * i) * inv_det, (a * i - c * g) * inv_det, (c * d - a * f) * inv_det],
+        [(d * h - e * g) * inv_det, (b * g - a * h) * inv_det, (a * e - b * d) * inv_det],
+    ]
+
+
+def remove_net_angular_momentum(sites: List[Site]) -> None:
+    total_mass = 0.0
+    com = [0.0, 0.0, 0.0]
+    for site in sites:
+        m = site.mass_amu
+        total_mass += m
+        com[0] += m * site.position_angstrom[0]
+        com[1] += m * site.position_angstrom[1]
+        com[2] += m * site.position_angstrom[2]
+    if total_mass <= 0.0:
+        return
+    com = [com[0] / total_mass, com[1] / total_mass, com[2] / total_mass]
+
+    inertia = [[0.0, 0.0, 0.0] for _ in range(3)]
+    angmom = [0.0, 0.0, 0.0]
+    for site in sites:
+        m = site.mass_amu
+        rx = site.position_angstrom[0] - com[0]
+        ry = site.position_angstrom[1] - com[1]
+        rz = site.position_angstrom[2] - com[2]
+        vx, vy, vz = site.velocity_ang_fs
+
+        angmom[0] += m * (ry * vz - rz * vy)
+        angmom[1] += m * (rz * vx - rx * vz)
+        angmom[2] += m * (rx * vy - ry * vx)
+
+        r2 = rx * rx + ry * ry + rz * rz
+        inertia[0][0] += m * (r2 - rx * rx)
+        inertia[1][1] += m * (r2 - ry * ry)
+        inertia[2][2] += m * (r2 - rz * rz)
+        inertia[0][1] -= m * rx * ry
+        inertia[0][2] -= m * rx * rz
+        inertia[1][2] -= m * ry * rz
+
+    inertia[1][0] = inertia[0][1]
+    inertia[2][0] = inertia[0][2]
+    inertia[2][1] = inertia[1][2]
+
+    inv_inertia = _invert_3x3(inertia)
+    if inv_inertia is None:
+        return
+
+    omega = [
+        inv_inertia[0][0] * angmom[0] + inv_inertia[0][1] * angmom[1] + inv_inertia[0][2] * angmom[2],
+        inv_inertia[1][0] * angmom[0] + inv_inertia[1][1] * angmom[1] + inv_inertia[1][2] * angmom[2],
+        inv_inertia[2][0] * angmom[0] + inv_inertia[2][1] * angmom[1] + inv_inertia[2][2] * angmom[2],
+    ]
+
+    for site in sites:
+        rx = site.position_angstrom[0] - com[0]
+        ry = site.position_angstrom[1] - com[1]
+        rz = site.position_angstrom[2] - com[2]
+        vcorr = [
+            omega[1] * rz - omega[2] * ry,
+            omega[2] * rx - omega[0] * rz,
+            omega[0] * ry - omega[1] * rx,
+        ]
+        site.velocity_ang_fs[0] -= vcorr[0]
+        site.velocity_ang_fs[1] -= vcorr[1]
+        site.velocity_ang_fs[2] -= vcorr[2]
+
+
+def remove_rigid_body_momentum(sites: List[Site]) -> None:
+    remove_net_linear_momentum(sites)
+    remove_net_angular_momentum(sites)
+    remove_net_linear_momentum(sites)
+
+
 def kinetic_energy_kcal_mol(sites: List[Site]) -> float:
     kinetic_internal = 0.0
     for site in sites:
@@ -672,11 +761,11 @@ def generate_configuration(
         seed_rng=rng,
     )
 
-    remove_net_linear_momentum(sites)
+    remove_rigid_body_momentum(sites)
     enforce_solvent_bond_constraints(sites, n_molecules, c1_c2_distance_angstrom)
     enforce_solvent_velocity_constraints(sites, n_molecules)
     enforce_ahb_colinearity_constraints(sites, constrain_velocities=True)
-    remove_net_linear_momentum(sites)
+    remove_rigid_body_momentum(sites)
     return sites
 
 
@@ -823,11 +912,11 @@ def run_nve_md(
 
         enforce_solvent_velocity_constraints(sites, n_solvent_molecules)
         enforce_ahb_colinearity_constraints(sites, constrain_velocities=True)
-        remove_net_linear_momentum(sites)
+        remove_rigid_body_momentum(sites)
         next_step = step + 1
         if rescale_interval_steps > 0 and next_step % rescale_interval_steps == 0:
             rescale_velocities_to_temperature(sites, target_temperature_k)
-            remove_net_linear_momentum(sites)
+            remove_rigid_body_momentum(sites)
 
         forces = new_forces
 
@@ -836,8 +925,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Generate and run NVE MD for coarse-grained chloromethane + AHB complex."
     )
-    parser.add_argument("--n-molecules", type=int, default=7)
-    parser.add_argument("--temperature", type=float, default=50.0, help="Kelvin")
+    parser.add_argument("--n-molecules", type=int, default=7, help="Number of solvent molecules (default: 7).")
+    parser.add_argument("--temperature", type=float, default=50.0, help="Kelvin (default: 50.0).")
     parser.add_argument(
         "--radius",
         type=float,
@@ -847,13 +936,20 @@ def parse_args() -> argparse.Namespace:
             "Default 5.0 is tuned for default 7 solvent molecules; consider increasing for larger systems."
         ),
     )
-    parser.add_argument("--bond-distance", type=float, default=1.7, help="Angstrom (solvent C1-C2)")
-    parser.add_argument("--min-distance", type=float, default=3.0, help="Angstrom")
-    parser.add_argument("--seed", type=int, default=20260218)
+    parser.add_argument(
+        "--bond-distance", type=float, default=1.7, help="Angstrom solvent C1-C2 bond distance (default: 1.7)."
+    )
+    parser.add_argument("--min-distance", type=float, default=3.0, help="Angstrom minimum inter-site distance (default: 3.0).")
+    parser.add_argument("--seed", type=int, default=20260218, help="RNG seed for random initialization (default: 20260218).")
 
-    parser.add_argument("--steps", type=int, default=1000)
-    parser.add_argument("--dt-fs", type=float, default=1.0)
-    parser.add_argument("--write-frequency", type=int, default=100)
+    parser.add_argument("--steps", type=int, default=1000, help="Number of MD integration steps (default: 1000).")
+    parser.add_argument("--dt-fs", type=float, default=1.0, help="MD time step in femtoseconds (default: 1.0).")
+    parser.add_argument(
+        "--write-frequency",
+        type=int,
+        default=100,
+        help="Write XYZ trajectory frame every N steps (default: 100).",
+    )
     parser.add_argument(
         "--wall-radius",
         type=float,
@@ -891,18 +987,37 @@ def parse_args() -> argparse.Namespace:
         "--restart-input",
         type=Path,
         default=None,
-        help="Read system state from restart snapshot JSON instead of random initialization.",
+        help=(
+            "Read system state from restart snapshot JSON instead of random initialization. "
+            "MD control parameters (steps, dt, temperature, wall, rescaling interval, etc.) "
+            "still come from current CLI arguments."
+        ),
     )
     parser.add_argument(
         "--restart-output",
         type=Path,
         default=Path("restart_snapshot.json"),
-        help="Write restart snapshot JSON at the end of the run.",
+        help="Write restart snapshot JSON at the end of the run (default: restart_snapshot.json).",
     )
 
-    parser.add_argument("--initial-output", type=Path, default=Path("solvent_initial.xyz"))
-    parser.add_argument("--trajectory", type=Path, default=Path("solvent_nve.xyz"))
-    parser.add_argument("--energy-log", type=Path, default=Path("solvent_energy.log"))
+    parser.add_argument(
+        "--initial-output",
+        type=Path,
+        default=Path("solvent_initial.xyz"),
+        help="Initial XYZ output path (default: solvent_initial.xyz).",
+    )
+    parser.add_argument(
+        "--trajectory",
+        type=Path,
+        default=Path("solvent_nve.xyz"),
+        help="Trajectory XYZ output path (default: solvent_nve.xyz).",
+    )
+    parser.add_argument(
+        "--energy-log",
+        type=Path,
+        default=Path("solvent_energy.log"),
+        help="Energy log output path (default: solvent_energy.log).",
+    )
     return parser.parse_args()
 
 
