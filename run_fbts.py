@@ -123,6 +123,12 @@ def parse_args() -> argparse.Namespace:
         help="Coherent-state variable log output path (default: fbts_coherent_state_vars.log).",
     )
     parser.add_argument(
+        "--coherent-seed",
+        type=int,
+        default=None,
+        help="RNG seed for coherent-state variable sampling (default: random entropy).",
+    )
+    parser.add_argument(
         "--traceless-diabatic",
         action="store_true",
         help="Use traceless transformed diabatic matrix as Hamiltonian base before adding coupling.",
@@ -526,10 +532,12 @@ def main() -> None:
     k_classical = kinetic_energy_classical_kcal_mol(sites)
     v_classical = classical_potential_kcal_mol(sites, n_solvent_molecules)
 
-    p_fwd = np.full(model.n_states, 0.001, dtype=float)
-    q_fwd = np.full(model.n_states, 0.001, dtype=float)
-    p_bwd = np.full(model.n_states, 0.001, dtype=float)
-    q_bwd = np.full(model.n_states, 0.001, dtype=float)
+    coherent_sigma = math.sqrt(HBAR_KCAL_MOL_PS / 2.0)
+    rng = np.random.default_rng(args.coherent_seed)
+    p_fwd = rng.normal(loc=0.0, scale=coherent_sigma, size=model.n_states)
+    q_fwd = rng.normal(loc=0.0, scale=coherent_sigma, size=model.n_states)
+    p_bwd = rng.normal(loc=0.0, scale=coherent_sigma, size=model.n_states)
+    q_bwd = rng.normal(loc=0.0, scale=coherent_sigma, size=model.n_states)
 
     prefactor = 1.0 / (2.0 * HBAR_KCAL_MOL_PS)
     header_cols = (
@@ -617,6 +625,8 @@ def main() -> None:
     print(f"Tr(V_coupling): {trace_v_coupling:.10f} kcal/mol")
     print(f"Tr(h_eff): {trace_h_eff:.10f} kcal/mol")
     print(f"FBTS prefactor 1/(2*hbar): {prefactor:.10f} (ps/(kcal/mol))")
+    print(f"Coherent variable sampling: independent Gaussian N(0, hbar/2), sigma={coherent_sigma:.10f}")
+    print(f"Coherent sampling seed: {args.coherent_seed if args.coherent_seed is not None else 'random'}")
     print(f"H_fwd: {h_fwd:.10f} kcal/mol")
     print(f"H_bwd: {h_bwd:.10f} kcal/mol")
     print(f"H_total: {h_total:.10f} kcal/mol")
