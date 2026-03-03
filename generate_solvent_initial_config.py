@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import json
 import math
 from pathlib import Path
 import random
@@ -156,6 +157,17 @@ def instantaneous_temperature(sites: List[Site], remove_momentum_dof: bool = Tru
     if remove_momentum_dof:
         dof -= 3
     return (2.0 * kinetic_energy_joule) / (dof * KB)
+
+
+def rescale_velocities_to_temperature(sites: List[Site], target_temperature_k: float) -> None:
+    current_temperature = instantaneous_temperature(sites)
+    if current_temperature <= 1e-12:
+        return
+    scale = math.sqrt(target_temperature_k / current_temperature)
+    for site in sites:
+        site.velocity_ang_fs[0] *= scale
+        site.velocity_ang_fs[1] *= scale
+        site.velocity_ang_fs[2] *= scale
 
 
 def get_lj_params(site_type_i: str, site_type_j: str) -> Optional[Tuple[float, float]]:
@@ -471,6 +483,52 @@ def enforce_solvent_velocity_constraints(sites: List[Site], n_solvent_molecules:
             sj.velocity_ang_fs[k] -= (mi / mt) * radial_rel * unit[k]
 
 
+def enforce_ahb_colinearity_constraints(sites: List[Site], constrain_velocities: bool) -> None:
+    idx_a = idx_h = idx_b = None
+    for idx, site in enumerate(sites):
+        if site.site_type == "A":
+            idx_a = idx
+        elif site.site_type == "H":
+            idx_h = idx
+        elif site.site_type == "B":
+            idx_b = idx
+
+    if idx_a is None or idx_h is None or idx_b is None:
+        return
+
+    ra = sites[idx_a].position_angstrom
+    rh = sites[idx_h].position_angstrom
+    rb = sites[idx_b].position_angstrom
+
+    ab = [rb[0] - ra[0], rb[1] - ra[1], rb[2] - ra[2]]
+    rab = norm(ab)
+    if rab < 1e-12:
+        return
+    u = [ab[0] / rab, ab[1] / rab, ab[2] / rab]
+
+    # Position projection: H remains on AB line.
+    ah = [rh[0] - ra[0], rh[1] - ra[1], rh[2] - ra[2]]
+    s = dot(ah, u)
+    sites[idx_h].position_angstrom[0] = ra[0] + s * u[0]
+    sites[idx_h].position_angstrom[1] = ra[1] + s * u[1]
+    sites[idx_h].position_angstrom[2] = ra[2] + s * u[2]
+
+    if not constrain_velocities:
+        return
+
+    va = sites[idx_a].velocity_ang_fs
+    vh = sites[idx_h].velocity_ang_fs
+    vb = sites[idx_b].velocity_ang_fs
+
+    # Velocity projection: remove H motion perpendicular to AB.
+    v_ref = [0.5 * (va[0] + vb[0]), 0.5 * (va[1] + vb[1]), 0.5 * (va[2] + vb[2])]
+    v_rel = [vh[0] - v_ref[0], vh[1] - v_ref[1], vh[2] - v_ref[2]]
+    v_rel_parallel = dot(v_rel, u)
+    sites[idx_h].velocity_ang_fs[0] = v_ref[0] + v_rel_parallel * u[0]
+    sites[idx_h].velocity_ang_fs[1] = v_ref[1] + v_rel_parallel * u[1]
+    sites[idx_h].velocity_ang_fs[2] = v_ref[2] + v_rel_parallel * u[2]
+
+
 def add_ahb_complex(
     sites: List[Site],
     n_solvent_molecules: int,
@@ -617,6 +675,7 @@ def generate_configuration(
     remove_net_linear_momentum(sites)
     enforce_solvent_bond_constraints(sites, n_molecules, c1_c2_distance_angstrom)
     enforce_solvent_velocity_constraints(sites, n_molecules)
+    enforce_ahb_colinearity_constraints(sites, constrain_velocities=True)
     remove_net_linear_momentum(sites)
     return sites
 
@@ -638,6 +697,49 @@ def write_initial_xyz(path: Path, sites: List[Site], comment: str) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def write_restart_snapshot(
+    path: Path,
+    sites: List[Site],
+    n_solvent_molecules: int,
+    metadata: Dict[str, float | int | str | None],
+) -> None:
+    payload = {
+        "n_solvent_molecules": n_solvent_molecules,
+        "metadata": metadata,
+        "sites": [
+            {
+                "molecule_id": site.molecule_id,
+                "site_type": site.site_type,
+                "label": site.label,
+                "mass_amu": site.mass_amu,
+                "position_angstrom": site.position_angstrom,
+                "velocity_ang_fs": site.velocity_ang_fs,
+            }
+            for site in sites
+        ],
+    }
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def read_restart_snapshot(path: Path) -> Tuple[List[Site], int]:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    n_solvent_molecules = int(payload["n_solvent_molecules"])
+
+    sites: List[Site] = []
+    for record in payload["sites"]:
+        sites.append(
+            Site(
+                molecule_id=int(record["molecule_id"]),
+                site_type=str(record["site_type"]),
+                label=str(record["label"]),
+                mass_amu=float(record["mass_amu"]),
+                position_angstrom=[float(v) for v in record["position_angstrom"]],
+                velocity_ang_fs=[float(v) for v in record["velocity_ang_fs"]],
+            )
+        )
+    return sites, n_solvent_molecules
+
+
 def run_nve_md(
     sites: List[Site],
     n_solvent_molecules: int,
@@ -645,12 +747,18 @@ def run_nve_md(
     dt_fs: float,
     write_frequency: int,
     solvent_bond_distance: float,
+    target_temperature_k: float,
+    rescale_interval_fs: float,
     wall_radius_angstrom: float,
     wall_k_kcal_mol_ang2: float,
     wall_width_angstrom: float,
     trajectory_path: Path,
     energy_log_path: Path,
 ) -> None:
+    rescale_interval_steps = 0
+    if rescale_interval_fs > 0.0:
+        rescale_interval_steps = max(1, int(round(rescale_interval_fs / dt_fs)))
+
     trajectory_path.write_text("", encoding="utf-8")
     energy_log_path.write_text("step time_fs KE_kcal_mol PE_kcal_mol TE_kcal_mol T_K Q_A Q_H Q_B f_pol r_AH\n", encoding="utf-8")
 
@@ -698,6 +806,7 @@ def run_nve_md(
             site.position_angstrom[2] += dt_fs * site.velocity_ang_fs[2]
 
         enforce_solvent_bond_constraints(sites, n_solvent_molecules, solvent_bond_distance)
+        enforce_ahb_colinearity_constraints(sites, constrain_velocities=False)
 
         new_forces, potential, q_a, q_h, q_b, f_pol, r_ah = compute_forces_and_potential(
             sites, n_solvent_molecules, wall_radius_angstrom, wall_k_kcal_mol_ang2, wall_width_angstrom
@@ -713,7 +822,12 @@ def run_nve_md(
             site.velocity_ang_fs[2] += 0.5 * dt_fs * az
 
         enforce_solvent_velocity_constraints(sites, n_solvent_molecules)
+        enforce_ahb_colinearity_constraints(sites, constrain_velocities=True)
         remove_net_linear_momentum(sites)
+        next_step = step + 1
+        if rescale_interval_steps > 0 and next_step % rescale_interval_steps == 0:
+            rescale_velocities_to_temperature(sites, target_temperature_k)
+            remove_net_linear_momentum(sites)
 
         forces = new_forces
 
@@ -764,6 +878,27 @@ def parse_args() -> argparse.Namespace:
             "(default: 0.5). Set 0 for unsmoothed harmonic onset."
         ),
     )
+    parser.add_argument(
+        "--rescale-interval-ps",
+        type=float,
+        default=0.5,
+        help=(
+            "Velocity rescaling interval in ps during equilibration mode. "
+            "Default 0.5 ps. Set <= 0 to disable rescaling."
+        ),
+    )
+    parser.add_argument(
+        "--restart-input",
+        type=Path,
+        default=None,
+        help="Read system state from restart snapshot JSON instead of random initialization.",
+    )
+    parser.add_argument(
+        "--restart-output",
+        type=Path,
+        default=Path("restart_snapshot.json"),
+        help="Write restart snapshot JSON at the end of the run.",
+    )
 
     parser.add_argument("--initial-output", type=Path, default=Path("solvent_initial.xyz"))
     parser.add_argument("--trajectory", type=Path, default=Path("solvent_nve.xyz"))
@@ -774,19 +909,24 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     wall_radius = args.wall_radius if args.wall_radius is not None else args.radius + 2.0
+    rescale_interval_fs = 1000.0 * args.rescale_interval_ps
 
-    sites = generate_configuration(
-        n_molecules=args.n_molecules,
-        temperature_k=args.temperature,
-        radius_angstrom=args.radius,
-        c1_c2_distance_angstrom=args.bond_distance,
-        min_inter_site_distance_angstrom=args.min_distance,
-        seed=args.seed,
-    )
+    if args.restart_input is not None:
+        sites, n_solvent_molecules = read_restart_snapshot(args.restart_input)
+    else:
+        sites = generate_configuration(
+            n_molecules=args.n_molecules,
+            temperature_k=args.temperature,
+            radius_angstrom=args.radius,
+            c1_c2_distance_angstrom=args.bond_distance,
+            min_inter_site_distance_angstrom=args.min_distance,
+            seed=args.seed,
+        )
+        n_solvent_molecules = args.n_molecules
 
     initial_ke = kinetic_energy_kcal_mol(sites)
     _, initial_pe, q_a_i, q_h_i, q_b_i, f_i, r_i = compute_forces_and_potential(
-        sites, args.n_molecules, wall_radius, args.wall_k, args.wall_width
+        sites, n_solvent_molecules, wall_radius, args.wall_k, args.wall_width
     )
     initial_temp = instantaneous_temperature(sites)
     initial_com_p = center_of_mass_momentum(sites)
@@ -804,11 +944,13 @@ def main() -> None:
 
     run_nve_md(
         sites=sites,
-        n_solvent_molecules=args.n_molecules,
+        n_solvent_molecules=n_solvent_molecules,
         steps=args.steps,
         dt_fs=args.dt_fs,
         write_frequency=args.write_frequency,
         solvent_bond_distance=args.bond_distance,
+        target_temperature_k=args.temperature,
+        rescale_interval_fs=rescale_interval_fs,
         wall_radius_angstrom=wall_radius,
         wall_k_kcal_mol_ang2=args.wall_k,
         wall_width_angstrom=args.wall_width,
@@ -818,7 +960,7 @@ def main() -> None:
 
     final_ke = kinetic_energy_kcal_mol(sites)
     _, final_pe, q_a_f, q_h_f, q_b_f, f_f, r_f = compute_forces_and_potential(
-        sites, args.n_molecules, wall_radius, args.wall_k, args.wall_width
+        sites, n_solvent_molecules, wall_radius, args.wall_k, args.wall_width
     )
     final_temp = instantaneous_temperature(sites)
     final_com_p = center_of_mass_momentum(sites)
@@ -845,9 +987,37 @@ def main() -> None:
         f"Smooth wall: R0={wall_radius:.3f} Å, k={args.wall_k:.3f} kcal/mol/Å^2, "
         f"width={args.wall_width:.3f} Å"
     )
+    if rescale_interval_fs > 0.0:
+        rescale_interval_steps = max(1, int(round(rescale_interval_fs / args.dt_fs)))
+        print(
+            f"Velocity rescaling: every {rescale_interval_steps} steps "
+            f"({rescale_interval_steps * args.dt_fs:.3f} fs) to T_target={args.temperature:.3f} K"
+        )
+    else:
+        print("Velocity rescaling: disabled")
+    if args.restart_input is not None:
+        print(f"Restart input used: {args.restart_input}")
+    else:
+        print("Restart input used: none (random initialization)")
+
+    write_restart_snapshot(
+        path=args.restart_output,
+        sites=sites,
+        n_solvent_molecules=n_solvent_molecules,
+        metadata={
+            "steps": args.steps,
+            "dt_fs": args.dt_fs,
+            "target_temperature_k": args.temperature,
+            "wall_radius_angstrom": wall_radius,
+            "wall_k_kcal_mol_ang2": args.wall_k,
+            "wall_width_angstrom": args.wall_width,
+            "rescale_interval_ps": args.rescale_interval_ps,
+        },
+    )
     print(f"Initial frame written to: {args.initial_output}")
     print(f"Trajectory written to: {args.trajectory}")
     print(f"Energy log written to: {args.energy_log}")
+    print(f"Restart snapshot written to: {args.restart_output}")
 
 
 if __name__ == "__main__":
