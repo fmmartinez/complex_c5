@@ -17,12 +17,24 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 import numpy as np
+try:
+    from numba import njit
+    NUMBA_AVAILABLE = True
+except Exception:  # pragma: no cover - fallback for environments without numba
+    NUMBA_AVAILABLE = False
+
+    def njit(*args, **kwargs):  # type: ignore
+        def _deco(func):
+            return func
+        return _deco
 
 COULOMB_KCAL_MOL_ANG_E2 = 332.063713299
 HBAR_J_S = 1.054571817e-34
 AVOGADRO = 6.02214076e23
 KCAL_PER_J = 1.0 / 4184.0
 HBAR_KCAL_MOL_PS = HBAR_J_S * AVOGADRO * KCAL_PER_J * 1.0e12
+AMU_ANG2_FS2_TO_KCAL_MOL = 2390.05736055072
+KCAL_MOL_ANG_TO_AMU_ANG_FS2 = 1.0 / AMU_ANG2_FS2_TO_KCAL_MOL
 
 CHARGE = {"C1": +0.25, "C2": -0.25, "A": -0.5, "B": 0.0, "H": +0.5}
 
@@ -36,6 +48,14 @@ POLARIZATION = {
     "r0": 1.43,
     "l": 0.125,
 }
+POL_R0 = 1.43
+POL_L = 0.125
+POL_QA_COV = -0.5
+POL_QH_COV = +0.5
+POL_QB_COV = 0.0
+POL_QA_ION = -1.0
+POL_QH_ION = +0.5
+POL_QB_ION = +0.5
 
 SIGMA_SOLVENT = {"C1": 3.774, "C2": 3.481}
 EPSILON_SOLVENT = {"C1": 0.238, "C2": 0.415}
@@ -46,6 +66,8 @@ LJ_PARAMS: Dict[Tuple[str, str], Tuple[float, float]] = {
     ("B", "C1"): (3.5, 0.3974),
     ("B", "C2"): (3.5, 0.3974),
 }
+
+SITE_CODE = {"C1": 0, "C2": 1, "A": 2, "B": 3}
 
 
 @dataclass
@@ -131,6 +153,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--steps", type=int, default=1000, help="Number of FBTS integration steps (default: 1000).")
     parser.add_argument("--dt-fs", type=float, default=0.5, help="FBTS time step in fs (default: 0.5).")
     parser.add_argument(
+        "--bond-distance",
+        type=float,
+        default=1.7,
+        help="C1-C2 solvent rigid-bond distance in Angstrom (default: 1.7).",
+    )
+    parser.add_argument(
         "--write-frequency",
         type=int,
         default=100,
@@ -181,6 +209,28 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=Path("fbts_forces.log"),
         help="Force-component log output path (default: fbts_forces.log).",
+    )
+    parser.add_argument(
+        "--trajectory",
+        type=Path,
+        default=Path("fbts_nve.xyz"),
+        help="Classical-site trajectory XYZ output path (default: fbts_nve.xyz).",
+    )
+    parser.add_argument(
+        "--energy-log",
+        type=Path,
+        default=Path("fbts_energy.log"),
+        help="FBTS energy log output path (default: fbts_energy.log).",
+    )
+    parser.add_argument(
+        "--remove-com-momentum",
+        action="store_true",
+        help="Remove net linear center-of-mass momentum after each full integration step.",
+    )
+    parser.add_argument(
+        "--disable-numba",
+        action="store_true",
+        help="Disable Numba JIT acceleration even if numba is installed.",
     )
     parser.add_argument(
         "--force-check",
@@ -547,8 +597,13 @@ def interpolate_diabatic_with_derivatives_at_r_ab(
 
 
 def build_v_coupling_grid_kcal_mol(
-    sites: List[Site], n_solvent_molecules: int, r_ah_grid: np.ndarray
+    sites: List[Site], n_solvent_molecules: int, r_ah_grid: np.ndarray, use_numba: bool = False
 ) -> Tuple[np.ndarray, float]:
+    if use_numba and NUMBA_AVAILABLE:
+        pos, mol, stype = site_arrays(sites)
+        idx_a, idx_b = _find_indices_ab(sites)
+        v_grid, _, r_ab, _ = _coupling_grid_and_gradients_numba(pos, mol, stype, n_solvent_molecules, idx_a, idx_b, r_ah_grid)
+        return v_grid, r_ab
     idx_a, idx_b = _find_indices_ab(sites)
     ra = sites[idx_a].position_angstrom
     rb = sites[idx_b].position_angstrom
@@ -588,8 +643,12 @@ def build_v_coupling_grid_kcal_mol(
 
 
 def build_v_coupling_grid_and_gradients(
-    sites: List[Site], n_solvent_molecules: int, r_ah_grid: np.ndarray
+    sites: List[Site], n_solvent_molecules: int, r_ah_grid: np.ndarray, use_numba: bool = False
 ) -> Tuple[np.ndarray, np.ndarray, float, np.ndarray]:
+    if use_numba and NUMBA_AVAILABLE:
+        pos, mol, stype = site_arrays(sites)
+        idx_a, idx_b = _find_indices_ab(sites)
+        return _coupling_grid_and_gradients_numba(pos, mol, stype, n_solvent_molecules, idx_a, idx_b, r_ah_grid)
     idx_a, idx_b = _find_indices_ab(sites)
     ra = np.asarray(sites[idx_a].position_angstrom, dtype=float)
     rb = np.asarray(sites[idx_b].position_angstrom, dtype=float)
@@ -670,10 +729,13 @@ def analytic_quantum_forces_kcal_mol_ang(
     p_bwd: np.ndarray,
     q_bwd: np.ndarray,
     use_traceless: bool,
+    use_numba: bool,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     n_sites = len(sites)
     n_states = p_fwd.shape[0]
-    v_grid, grad_v, r_ab, u = build_v_coupling_grid_and_gradients(sites, n_solvent_molecules, spline_data.r_ah_grid)
+    v_grid, grad_v, r_ab, u = build_v_coupling_grid_and_gradients(
+        sites, n_solvent_molecules, spline_data.r_ah_grid, use_numba=use_numba
+    )
     h_dia, dh_dr, lambda_grid, dlambda_dr, _ = interpolate_diabatic_with_derivatives_at_r_ab(spline_data, r_ab)
     h_base = make_traceless(h_dia) if use_traceless else h_dia
     v_mat = coupling_matrix_kcal_mol(lambda_grid, v_grid, spline_data.r_ah_weights)
@@ -768,7 +830,285 @@ def clone_sites(sites: List[Site]) -> List[Site]:
     ]
 
 
-def classical_forces_kcal_mol_ang(sites: List[Site], n_solvent_molecules: int) -> np.ndarray:
+def remove_net_linear_momentum(sites: List[Site]) -> None:
+    total_mass = 0.0
+    px = py = pz = 0.0
+    for site in sites:
+        vx, vy, vz = site.velocity_ang_fs
+        total_mass += site.mass_amu
+        px += site.mass_amu * vx
+        py += site.mass_amu * vy
+        pz += site.mass_amu * vz
+    if total_mass <= 0.0:
+        return
+    vcm = [px / total_mass, py / total_mass, pz / total_mass]
+    for site in sites:
+        site.velocity_ang_fs[0] -= vcm[0]
+        site.velocity_ang_fs[1] -= vcm[1]
+        site.velocity_ang_fs[2] -= vcm[2]
+
+
+def solvent_pair_indices(sites: List[Site], n_solvent_molecules: int) -> List[Tuple[int, int]]:
+    pairs: List[Tuple[int, int]] = []
+    by_mol: Dict[int, Dict[str, int]] = {}
+    for i, s in enumerate(sites):
+        if s.molecule_id >= n_solvent_molecules:
+            continue
+        if s.site_type not in {"C1", "C2"}:
+            continue
+        by_mol.setdefault(s.molecule_id, {})[s.site_type] = i
+    for mol in range(n_solvent_molecules):
+        entry = by_mol.get(mol, {})
+        if "C1" in entry and "C2" in entry:
+            pairs.append((entry["C1"], entry["C2"]))
+    return pairs
+
+
+def enforce_solvent_bond_constraints(sites: List[Site], pairs: List[Tuple[int, int]], bond_distance: float) -> None:
+    for i, j in pairs:
+        si = sites[i]
+        sj = sites[j]
+        rij = [
+            sj.position_angstrom[0] - si.position_angstrom[0],
+            sj.position_angstrom[1] - si.position_angstrom[1],
+            sj.position_angstrom[2] - si.position_angstrom[2],
+        ]
+        r = norm3(rij)
+        if r < 1e-12:
+            continue
+        unit = [rij[0] / r, rij[1] / r, rij[2] / r]
+        delta = r - bond_distance
+        mi = si.mass_amu
+        mj = sj.mass_amu
+        mt = mi + mj
+        corr_i = (mj / mt) * delta
+        corr_j = -(mi / mt) * delta
+        for k in range(3):
+            si.position_angstrom[k] += corr_i * unit[k]
+            sj.position_angstrom[k] += corr_j * unit[k]
+
+
+def enforce_solvent_velocity_constraints(sites: List[Site], pairs: List[Tuple[int, int]]) -> None:
+    for i, j in pairs:
+        si = sites[i]
+        sj = sites[j]
+        rij = [
+            sj.position_angstrom[0] - si.position_angstrom[0],
+            sj.position_angstrom[1] - si.position_angstrom[1],
+            sj.position_angstrom[2] - si.position_angstrom[2],
+        ]
+        r = norm3(rij)
+        if r < 1e-12:
+            continue
+        unit = [rij[0] / r, rij[1] / r, rij[2] / r]
+        vrel = [
+            sj.velocity_ang_fs[0] - si.velocity_ang_fs[0],
+            sj.velocity_ang_fs[1] - si.velocity_ang_fs[1],
+            sj.velocity_ang_fs[2] - si.velocity_ang_fs[2],
+        ]
+        radial_rel = vrel[0] * unit[0] + vrel[1] * unit[1] + vrel[2] * unit[2]
+        mi = si.mass_amu
+        mj = sj.mass_amu
+        mt = mi + mj
+        for k in range(3):
+            si.velocity_ang_fs[k] += (mj / mt) * radial_rel * unit[k]
+            sj.velocity_ang_fs[k] -= (mi / mt) * radial_rel * unit[k]
+
+
+def append_xyz_frame(path: Path, sites: List[Site], comment: str) -> None:
+    lines = [str(len(sites)), comment]
+    for s in sites:
+        x, y, z = s.position_angstrom
+        lines.append(f"{s.label:2s} {x: .8f} {y: .8f} {z: .8f}")
+    with path.open("a", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def site_arrays(sites: List[Site]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    n = len(sites)
+    pos = np.zeros((n, 3), dtype=np.float64)
+    mol = np.zeros(n, dtype=np.int64)
+    stype = np.zeros(n, dtype=np.int64)
+    for i, s in enumerate(sites):
+        pos[i, 0] = s.position_angstrom[0]
+        pos[i, 1] = s.position_angstrom[1]
+        pos[i, 2] = s.position_angstrom[2]
+        mol[i] = s.molecule_id
+        stype[i] = SITE_CODE[s.site_type]
+    return pos, mol, stype
+
+
+@njit(cache=True)
+def _classical_forces_numba(pos: np.ndarray, mol: np.ndarray, stype: np.ndarray, n_solvent_molecules: int) -> np.ndarray:
+    n_sites = pos.shape[0]
+    forces = np.zeros((n_sites, 3), dtype=np.float64)
+    for i in range(n_sites):
+        xi = pos[i, 0]
+        yi = pos[i, 1]
+        zi = pos[i, 2]
+        ti = stype[i]
+        for j in range(i + 1, n_sites):
+            tj = stype[j]
+            is_solvent_pair = (mol[i] < n_solvent_molecules) and (mol[j] < n_solvent_molecules)
+            if is_solvent_pair and mol[i] == mol[j]:
+                continue
+
+            dx = xi - pos[j, 0]
+            dy = yi - pos[j, 1]
+            dz = zi - pos[j, 2]
+            r2 = dx * dx + dy * dy + dz * dz
+            if r2 < 1e-16:
+                r2 = 1e-16
+            r = math.sqrt(r2)
+            inv_r = 1.0 / r
+            dUdr = 0.0
+
+            # LJ term
+            has_lj = False
+            sigma = 0.0
+            epsilon = 0.0
+            if ti < 2 and tj < 2:
+                has_lj = True
+                if ti == 0:
+                    sigma_i = 3.774
+                    eps_i = 0.238
+                else:
+                    sigma_i = 3.481
+                    eps_i = 0.415
+                if tj == 0:
+                    sigma_j = 3.774
+                    eps_j = 0.238
+                else:
+                    sigma_j = 3.481
+                    eps_j = 0.415
+                sigma = 0.5 * (sigma_i + sigma_j)
+                epsilon = math.sqrt(eps_i * eps_j)
+            elif (ti == 2 and tj == 0) or (ti == 0 and tj == 2) or (ti == 2 and tj == 1) or (ti == 1 and tj == 2) or (ti == 3 and tj == 0) or (ti == 0 and tj == 3) or (ti == 3 and tj == 1) or (ti == 1 and tj == 3):
+                has_lj = True
+                sigma = 3.5
+                epsilon = 0.3974
+
+            if has_lj:
+                sr = sigma * inv_r
+                sr2 = sr * sr
+                sr6 = sr2 * sr2 * sr2
+                sr12 = sr6 * sr6
+                dUdr += 4.0 * epsilon * (-12.0 * sr12 * inv_r + 6.0 * sr6 * inv_r)
+
+            # Coulomb only for solvent-solvent
+            if ti < 2 and tj < 2:
+                qi = 0.25 if ti == 0 else -0.25
+                qj = 0.25 if tj == 0 else -0.25
+                dUdr += -COULOMB_KCAL_MOL_ANG_E2 * qi * qj * inv_r * inv_r
+
+            if dUdr == 0.0:
+                continue
+            scale = -dUdr * inv_r
+            fx = scale * dx
+            fy = scale * dy
+            fz = scale * dz
+            forces[i, 0] += fx
+            forces[i, 1] += fy
+            forces[i, 2] += fz
+            forces[j, 0] -= fx
+            forces[j, 1] -= fy
+            forces[j, 2] -= fz
+    return forces
+
+
+@njit(cache=True)
+def _coupling_grid_and_gradients_numba(
+    pos: np.ndarray,
+    mol: np.ndarray,
+    stype: np.ndarray,
+    n_solvent_molecules: int,
+    idx_a: int,
+    idx_b: int,
+    r_ah_grid: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, float, np.ndarray]:
+    n_sites = pos.shape[0]
+    n_grid = r_ah_grid.shape[0]
+    grad_v = np.zeros((n_sites, 3, n_grid), dtype=np.float64)
+    v_grid = np.zeros(n_grid, dtype=np.float64)
+
+    ra = pos[idx_a]
+    rb = pos[idx_b]
+    r_vec = np.array([rb[0] - ra[0], rb[1] - ra[1], rb[2] - ra[2]], dtype=np.float64)
+    r_ab = math.sqrt(r_vec[0] * r_vec[0] + r_vec[1] * r_vec[1] + r_vec[2] * r_vec[2])
+    if r_ab < 1e-12:
+        r_ab = 1e-12
+    u = r_vec / r_ab
+
+    for ig in range(n_grid):
+        r_ah = r_ah_grid[ig]
+        dr = r_ah - POL_R0
+        l = POL_L
+        denom = math.sqrt(dr * dr + l * l)
+        f = 0.5 * (1.0 + dr / denom)
+        q_a = (1.0 - f) * POL_QA_COV + f * POL_QA_ION
+        q_h = (1.0 - f) * POL_QH_COV + f * POL_QH_ION
+        q_b = (1.0 - f) * POL_QB_COV + f * POL_QB_ION
+
+        rh = ra + r_ah * u
+        alpha = r_ah / r_ab
+        grad_ra = np.zeros(3, dtype=np.float64)
+        grad_rb = np.zeros(3, dtype=np.float64)
+
+        for s in range(n_sites):
+            if mol[s] >= n_solvent_molecules:
+                continue
+            if stype[s] > 1:
+                continue
+            q_s = 0.25 if stype[s] == 0 else -0.25
+            rs = pos[s]
+            d_h = rs - rh
+            d_a = rs - ra
+            d_b = rs - rb
+            r_h = math.sqrt(d_h[0] * d_h[0] + d_h[1] * d_h[1] + d_h[2] * d_h[2])
+            r_a = math.sqrt(d_a[0] * d_a[0] + d_a[1] * d_a[1] + d_a[2] * d_a[2])
+            r_b = math.sqrt(d_b[0] * d_b[0] + d_b[1] * d_b[1] + d_b[2] * d_b[2])
+            if r_h < 1e-12:
+                r_h = 1e-12
+            if r_a < 1e-12:
+                r_a = 1e-12
+            if r_b < 1e-12:
+                r_b = 1e-12
+            inv_rh = 1.0 / r_h
+            inv_ra = 1.0 / r_a
+            inv_rb = 1.0 / r_b
+            v_grid[ig] += COULOMB_KCAL_MOL_ANG_E2 * q_s * (q_h * inv_rh + q_a * inv_ra + q_b * inv_rb)
+
+            g_h = d_h / (r_h * r_h * r_h)
+            g_a = d_a / (r_a * r_a * r_a)
+            g_b = d_b / (r_b * r_b * r_b)
+            udot_gh = u[0] * g_h[0] + u[1] * g_h[1] + u[2] * g_h[2]
+            proj_gh0 = g_h[0] - u[0] * udot_gh
+            proj_gh1 = g_h[1] - u[1] * udot_gh
+            proj_gh2 = g_h[2] - u[2] * udot_gh
+            jra0 = g_h[0] - alpha * proj_gh0
+            jra1 = g_h[1] - alpha * proj_gh1
+            jra2 = g_h[2] - alpha * proj_gh2
+            jrb0 = alpha * proj_gh0
+            jrb1 = alpha * proj_gh1
+            jrb2 = alpha * proj_gh2
+            pref = COULOMB_KCAL_MOL_ANG_E2 * q_s
+            grad_ra[0] += pref * (q_h * jra0 + q_a * g_a[0])
+            grad_ra[1] += pref * (q_h * jra1 + q_a * g_a[1])
+            grad_ra[2] += pref * (q_h * jra2 + q_a * g_a[2])
+            grad_rb[0] += pref * (q_h * jrb0 + q_b * g_b[0])
+            grad_rb[1] += pref * (q_h * jrb1 + q_b * g_b[1])
+            grad_rb[2] += pref * (q_h * jrb2 + q_b * g_b[2])
+            grad_v[s, :, ig] += pref * (q_h * (-g_h) + q_a * (-g_a) + q_b * (-g_b))
+
+        grad_v[idx_a, :, ig] += grad_ra
+        grad_v[idx_b, :, ig] += grad_rb
+
+    return v_grid, grad_v, r_ab, u
+
+def classical_forces_kcal_mol_ang(sites: List[Site], n_solvent_molecules: int, use_numba: bool = False) -> np.ndarray:
+    if use_numba and NUMBA_AVAILABLE:
+        pos, mol, stype = site_arrays(sites)
+        return _classical_forces_numba(pos, mol, stype, n_solvent_molecules)
     n_sites = len(sites)
     forces = np.zeros((n_sites, 3), dtype=float)
     for i in range(n_sites):
@@ -826,8 +1166,11 @@ def evaluate_hamiltonian(
     p_bwd: np.ndarray,
     q_bwd: np.ndarray,
     use_traceless: bool,
+    use_numba: bool,
 ) -> EnergyEval:
-    v_coupling_grid, r_ab = build_v_coupling_grid_kcal_mol(sites, n_solvent_molecules, spline_data.r_ah_grid)
+    v_coupling_grid, r_ab = build_v_coupling_grid_kcal_mol(
+        sites, n_solvent_molecules, spline_data.r_ah_grid, use_numba=use_numba
+    )
     h_dia, lambda_grid, was_clamped = interpolate_diabatic_at_r_ab(spline_data, r_ab)
     h_base = make_traceless(h_dia) if use_traceless else h_dia
     v_coupling = coupling_matrix_kcal_mol(lambda_grid, v_coupling_grid, spline_data.r_ah_weights)
@@ -888,6 +1231,7 @@ def compute_force_components(
     use_traceless: bool,
     delta_ang: float,
     force_mode: str,
+    use_numba: bool,
 ) -> ForceComponents:
     def eval_obj(local_sites: List[Site]) -> EnergyEval:
         return evaluate_hamiltonian(
@@ -899,6 +1243,7 @@ def compute_force_components(
             p_bwd,
             q_bwd,
             use_traceless,
+            use_numba,
         )
 
     if force_mode == "fd":
@@ -906,11 +1251,11 @@ def compute_force_components(
         f_trace = fd_forces_from_component(sites, lambda s: eval_obj(s).trace_term, delta_ang)
         f_coherent = fd_forces_from_component(sites, lambda s: eval_obj(s).coherent_term, delta_ang)
     elif force_mode == "hybrid":
-        f_classical = classical_forces_kcal_mol_ang(sites, n_solvent_molecules)
+        f_classical = classical_forces_kcal_mol_ang(sites, n_solvent_molecules, use_numba=use_numba)
         f_trace = fd_forces_from_component(sites, lambda s: eval_obj(s).trace_term, delta_ang)
         f_coherent = fd_forces_from_component(sites, lambda s: eval_obj(s).coherent_term, delta_ang)
     elif force_mode == "analytic":
-        f_classical = classical_forces_kcal_mol_ang(sites, n_solvent_molecules)
+        f_classical = classical_forces_kcal_mol_ang(sites, n_solvent_molecules, use_numba=use_numba)
         f_trace, f_coherent, _ = analytic_quantum_forces_kcal_mol_ang(
             sites,
             n_solvent_molecules,
@@ -920,6 +1265,7 @@ def compute_force_components(
             p_bwd,
             q_bwd,
             use_traceless,
+            use_numba,
         )
     else:
         raise ValueError(f"Unknown force mode: {force_mode}")
@@ -937,6 +1283,7 @@ def rms_and_max_abs_diff(a: np.ndarray, b: np.ndarray) -> Tuple[float, float]:
 
 def main() -> None:
     args = parse_args()
+    use_numba = NUMBA_AVAILABLE and (not args.disable_numba)
 
     sites, n_solvent_molecules = load_restart_snapshot(args.restart_input)
     model = load_diabatic_model(args.diabatic_json)
@@ -990,7 +1337,7 @@ def main() -> None:
     )
 
     eval_res = evaluate_hamiltonian(
-        sites, n_solvent_molecules, spline_data, p_fwd, q_fwd, p_bwd, q_bwd, args.traceless_diabatic
+        sites, n_solvent_molecules, spline_data, p_fwd, q_fwd, p_bwd, q_bwd, args.traceless_diabatic, use_numba
     )
     force_res = compute_force_components(
         sites=sites,
@@ -1003,6 +1350,7 @@ def main() -> None:
         use_traceless=args.traceless_diabatic,
         delta_ang=args.fd_step_ang,
         force_mode=args.force_mode,
+        use_numba=use_numba,
     )
 
     if args.force_check:
@@ -1017,6 +1365,7 @@ def main() -> None:
             use_traceless=args.traceless_diabatic,
             delta_ang=args.fd_step_ang,
             force_mode="fd",
+            use_numba=use_numba,
         )
         an_ref = compute_force_components(
             sites=sites,
@@ -1029,6 +1378,7 @@ def main() -> None:
             use_traceless=args.traceless_diabatic,
             delta_ang=args.fd_step_ang,
             force_mode="analytic",
+            use_numba=use_numba,
         )
 
         rms_total, max_total = rms_and_max_abs_diff(an_ref.total, fd_ref.total)
@@ -1055,35 +1405,21 @@ def main() -> None:
             raise SystemExit(2)
         return
 
+    pair_idx = solvent_pair_indices(sites, n_solvent_molecules)
+    args.trajectory.write_text("", encoding="utf-8")
+    args.energy_log.write_text(
+        "step time_fs K_classical V_classical trace_term coherent_term H_fwd H_bwd H_total R_AB\n",
+        encoding="utf-8",
+    )
+
+    dt_fs = args.dt_fs
+    dt_ps = dt_fs * 1.0e-3
+    pq_fac = dt_ps / HBAR_KCAL_MOL_PS
+
     for step in range(args.steps + 1):
-        if step % args.write_frequency != 0:
-            continue
-
         eval_res = evaluate_hamiltonian(
-            sites, n_solvent_molecules, spline_data, p_fwd, q_fwd, p_bwd, q_bwd, args.traceless_diabatic
+            sites, n_solvent_molecules, spline_data, p_fwd, q_fwd, p_bwd, q_bwd, args.traceless_diabatic, use_numba
         )
-        tr_h_eff = float(np.trace(eval_res.h_eff))
-        tr_h_base = float(np.trace(eval_res.h_base))
-        tr_h_dia = float(np.trace(eval_res.h_dia))
-        tr_v_coupling = float(np.trace(eval_res.v_coupling))
-
-        row = [str(step), f"{step * args.dt_fs:.6f}"]
-        row += [f"{v:.10f}" for v in flatten_matrix_row_major(eval_res.h_eff)]
-        row += [f"{v:.10f}" for v in flatten_matrix_row_major(eval_res.h_base)]
-        row += [f"{v:.10f}" for v in flatten_matrix_row_major(eval_res.h_dia)]
-        row += [f"{v:.10f}" for v in flatten_matrix_row_major(eval_res.v_coupling)]
-        row += [f"{tr_h_eff:.10f}", f"{tr_h_base:.10f}", f"{tr_h_dia:.10f}", f"{tr_v_coupling:.10f}"]
-        with args.h_eff_log.open("a", encoding="utf-8") as f:
-            f.write(" ".join(row) + "\n")
-
-        coh_row = [str(step), f"{step * args.dt_fs:.6f}"]
-        coh_row += [f"{float(v):.10f}" for v in p_fwd]
-        coh_row += [f"{float(v):.10f}" for v in q_fwd]
-        coh_row += [f"{float(v):.10f}" for v in p_bwd]
-        coh_row += [f"{float(v):.10f}" for v in q_bwd]
-        with args.coherent_vars_log.open("a", encoding="utf-8") as f:
-            f.write(" ".join(coh_row) + "\n")
-
         force_res = compute_force_components(
             sites=sites,
             n_solvent_molecules=n_solvent_molecules,
@@ -1095,31 +1431,126 @@ def main() -> None:
             use_traceless=args.traceless_diabatic,
             delta_ang=args.fd_step_ang,
             force_mode=args.force_mode,
+            use_numba=use_numba,
         )
-        with args.forces_log.open("a", encoding="utf-8") as f:
-            for i, site in enumerate(sites):
-                row_f = [
-                    str(step),
-                    f"{step * args.dt_fs:.6f}",
-                    str(i),
-                    site.site_type,
-                    f"{force_res.total[i, 0]:.10f}",
-                    f"{force_res.total[i, 1]:.10f}",
-                    f"{force_res.total[i, 2]:.10f}",
-                    f"{force_res.classical[i, 0]:.10f}",
-                    f"{force_res.classical[i, 1]:.10f}",
-                    f"{force_res.classical[i, 2]:.10f}",
-                    f"{force_res.trace[i, 0]:.10f}",
-                    f"{force_res.trace[i, 1]:.10f}",
-                    f"{force_res.trace[i, 2]:.10f}",
-                    f"{force_res.coherent[i, 0]:.10f}",
-                    f"{force_res.coherent[i, 1]:.10f}",
-                    f"{force_res.coherent[i, 2]:.10f}",
-                ]
-                f.write(" ".join(row_f) + "\n")
+
+        if step % args.write_frequency == 0:
+            tr_h_eff = float(np.trace(eval_res.h_eff))
+            tr_h_base = float(np.trace(eval_res.h_base))
+            tr_h_dia = float(np.trace(eval_res.h_dia))
+            tr_v_coupling = float(np.trace(eval_res.v_coupling))
+
+            row = [str(step), f"{step * dt_fs:.6f}"]
+            row += [f"{v:.10f}" for v in flatten_matrix_row_major(eval_res.h_eff)]
+            row += [f"{v:.10f}" for v in flatten_matrix_row_major(eval_res.h_base)]
+            row += [f"{v:.10f}" for v in flatten_matrix_row_major(eval_res.h_dia)]
+            row += [f"{v:.10f}" for v in flatten_matrix_row_major(eval_res.v_coupling)]
+            row += [f"{tr_h_eff:.10f}", f"{tr_h_base:.10f}", f"{tr_h_dia:.10f}", f"{tr_v_coupling:.10f}"]
+            with args.h_eff_log.open("a", encoding="utf-8") as f:
+                f.write(" ".join(row) + "\n")
+
+            coh_row = [str(step), f"{step * dt_fs:.6f}"]
+            coh_row += [f"{float(v):.10f}" for v in p_fwd]
+            coh_row += [f"{float(v):.10f}" for v in q_fwd]
+            coh_row += [f"{float(v):.10f}" for v in p_bwd]
+            coh_row += [f"{float(v):.10f}" for v in q_bwd]
+            with args.coherent_vars_log.open("a", encoding="utf-8") as f:
+                f.write(" ".join(coh_row) + "\n")
+
+            with args.forces_log.open("a", encoding="utf-8") as f:
+                for i, site in enumerate(sites):
+                    row_f = [
+                        str(step),
+                        f"{step * dt_fs:.6f}",
+                        str(i),
+                        site.site_type,
+                        f"{force_res.total[i, 0]:.10f}",
+                        f"{force_res.total[i, 1]:.10f}",
+                        f"{force_res.total[i, 2]:.10f}",
+                        f"{force_res.classical[i, 0]:.10f}",
+                        f"{force_res.classical[i, 1]:.10f}",
+                        f"{force_res.classical[i, 2]:.10f}",
+                        f"{force_res.trace[i, 0]:.10f}",
+                        f"{force_res.trace[i, 1]:.10f}",
+                        f"{force_res.trace[i, 2]:.10f}",
+                        f"{force_res.coherent[i, 0]:.10f}",
+                        f"{force_res.coherent[i, 1]:.10f}",
+                        f"{force_res.coherent[i, 2]:.10f}",
+                    ]
+                    f.write(" ".join(row_f) + "\n")
+
+            with args.energy_log.open("a", encoding="utf-8") as f:
+                f.write(
+                    f"{step} {step * dt_fs:.6f} {eval_res.k_classical:.10f} {eval_res.v_classical:.10f} "
+                    f"{eval_res.trace_term:.10f} {eval_res.coherent_term:.10f} "
+                    f"{eval_res.h_fwd:.10f} {eval_res.h_bwd:.10f} {eval_res.h_total:.10f} {eval_res.r_ab:.10f}\n"
+                )
+
+            append_xyz_frame(
+                args.trajectory,
+                sites,
+                (
+                    f"step={step} time_fs={step * dt_fs:.3f} "
+                    f"H_total={eval_res.h_total:.6f} H_fwd={eval_res.h_fwd:.6f} H_bwd={eval_res.h_bwd:.6f}"
+                ),
+            )
 
         if eval_res.was_clamped:
             break
+        if step == args.steps:
+            break
+
+        # Half-kick for classical velocities with current forces.
+        for i, site in enumerate(sites):
+            inv_m = 1.0 / site.mass_amu
+            site.velocity_ang_fs[0] += 0.5 * dt_fs * force_res.total[i, 0] * KCAL_MOL_ANG_TO_AMU_ANG_FS2 * inv_m
+            site.velocity_ang_fs[1] += 0.5 * dt_fs * force_res.total[i, 1] * KCAL_MOL_ANG_TO_AMU_ANG_FS2 * inv_m
+            site.velocity_ang_fs[2] += 0.5 * dt_fs * force_res.total[i, 2] * KCAL_MOL_ANG_TO_AMU_ANG_FS2 * inv_m
+
+        # Half-kick for coherent p variables.
+        p_fwd = p_fwd - 0.5 * pq_fac * (eval_res.h_eff @ q_fwd)
+        p_bwd = p_bwd - 0.5 * pq_fac * (eval_res.h_eff @ q_bwd)
+
+        # Drift nuclei.
+        for site in sites:
+            site.position_angstrom[0] += dt_fs * site.velocity_ang_fs[0]
+            site.position_angstrom[1] += dt_fs * site.velocity_ang_fs[1]
+            site.position_angstrom[2] += dt_fs * site.velocity_ang_fs[2]
+        enforce_solvent_bond_constraints(sites, pair_idx, args.bond_distance)
+
+        # Evaluate at t+dt geometry (with p at half-step), then drift q.
+        eval_mid = evaluate_hamiltonian(
+            sites, n_solvent_molecules, spline_data, p_fwd, q_fwd, p_bwd, q_bwd, args.traceless_diabatic, use_numba
+        )
+        q_fwd = q_fwd + pq_fac * (eval_mid.h_eff @ p_fwd)
+        q_bwd = q_bwd + pq_fac * (eval_mid.h_eff @ p_bwd)
+
+        # Final half-kick for p using q(t+dt).
+        p_fwd = p_fwd - 0.5 * pq_fac * (eval_mid.h_eff @ q_fwd)
+        p_bwd = p_bwd - 0.5 * pq_fac * (eval_mid.h_eff @ q_bwd)
+
+        # New forces with updated geometry and coherent variables, then classical half-kick.
+        force_new = compute_force_components(
+            sites=sites,
+            n_solvent_molecules=n_solvent_molecules,
+            spline_data=spline_data,
+            p_fwd=p_fwd,
+            q_fwd=q_fwd,
+            p_bwd=p_bwd,
+            q_bwd=q_bwd,
+            use_traceless=args.traceless_diabatic,
+            delta_ang=args.fd_step_ang,
+            force_mode=args.force_mode,
+            use_numba=use_numba,
+        )
+        for i, site in enumerate(sites):
+            inv_m = 1.0 / site.mass_amu
+            site.velocity_ang_fs[0] += 0.5 * dt_fs * force_new.total[i, 0] * KCAL_MOL_ANG_TO_AMU_ANG_FS2 * inv_m
+            site.velocity_ang_fs[1] += 0.5 * dt_fs * force_new.total[i, 1] * KCAL_MOL_ANG_TO_AMU_ANG_FS2 * inv_m
+            site.velocity_ang_fs[2] += 0.5 * dt_fs * force_new.total[i, 2] * KCAL_MOL_ANG_TO_AMU_ANG_FS2 * inv_m
+        enforce_solvent_velocity_constraints(sites, pair_idx)
+        if args.remove_com_momentum:
+            remove_net_linear_momentum(sites)
 
     trace_h_eff = float(np.trace(eval_res.h_eff))
     trace_h_base = float(np.trace(eval_res.h_base))
@@ -1146,11 +1577,14 @@ def main() -> None:
     print(f"FBTS prefactor 1/(2*hbar): {prefactor:.10f} (ps/(kcal/mol))")
     print(f"Coherent variable sampling: independent Gaussian N(0, hbar/2), sigma={coherent_sigma:.10f}")
     print(f"Coherent sampling seed: {args.coherent_seed if args.coherent_seed is not None else 'random'}")
+    print(f"Numba acceleration: {'enabled' if use_numba else 'disabled'}")
     print(f"Force mode: {args.force_mode}")
     print(f"FD displacement: {args.fd_step_ang:.3e} Angstrom")
     print(f"H_fwd: {eval_res.h_fwd:.10f} kcal/mol")
     print(f"H_bwd: {eval_res.h_bwd:.10f} kcal/mol")
     print(f"H_total: {eval_res.h_total:.10f} kcal/mol")
+    print(f"Trajectory: {args.trajectory}")
+    print(f"Energy log: {args.energy_log}")
     print(f"Effective Hamiltonian log: {args.h_eff_log}")
     print(f"Coherent-state variables log: {args.coherent_vars_log}")
     print(f"Forces log: {args.forces_log}")
@@ -1164,7 +1598,7 @@ def main() -> None:
         f"Runtime controls (CLI): steps={args.steps}, dt_fs={args.dt_fs}, "
         f"write_frequency={args.write_frequency}"
     )
-    print("Next step: wire FBTS propagation and forces using these energy terms.")
+    print("FBTS propagation completed.")
 
 
 if __name__ == "__main__":
