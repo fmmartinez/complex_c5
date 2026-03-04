@@ -179,7 +179,7 @@ def parse_args() -> argparse.Namespace:
         default="debug",
         help=(
             "Run mode: 'debug' writes full diagnostics; "
-            "'production' writes only essential trajectory+energy logs (default: debug)."
+            "'production' writes trajectory + energy + h_eff + coherent-vars logs (default: debug)."
         ),
     )
     parser.add_argument(
@@ -1456,7 +1456,8 @@ def main() -> None:
     if args.log_stride is not None and args.log_stride <= 0:
         raise ValueError("--log-stride must be > 0 when provided.")
     log_stride = args.log_stride if args.log_stride is not None else args.write_frequency
-    diagnostics_enabled = args.run_mode == "debug"
+    write_matrix_logs = True
+    write_force_logs = args.run_mode == "debug"
 
     sites, n_solvent_molecules = load_restart_snapshot(args.restart_input)
     model = load_diabatic_model(args.diabatic_json)
@@ -1561,7 +1562,7 @@ def main() -> None:
         return
 
     pair_idx = solvent_pair_indices(sites, n_solvent_molecules)
-    if diagnostics_enabled:
+    if write_matrix_logs:
         header_cols = (
             ["step", "time_fs"]
             + matrix_element_labels("h_eff", model.n_states)
@@ -1575,6 +1576,7 @@ def main() -> None:
             " ".join(["step", "time_fs"] + coherent_var_labels(model.n_states)) + "\n",
             encoding="utf-8",
         )
+    if write_force_logs:
         args.forces_log.write_text(
             " ".join(
                 [
@@ -1635,7 +1637,7 @@ def main() -> None:
         do_log_write = (step % log_stride) == 0
         do_traj_write = (step % args.write_frequency) == 0
 
-        if do_log_write and diagnostics_enabled:
+        if do_log_write and write_matrix_logs:
             tr_h_eff = float(np.trace(eval_res.h_eff))
             tr_h_base = float(np.trace(eval_res.h_base))
             tr_h_dia = float(np.trace(eval_res.h_dia))
@@ -1658,37 +1660,38 @@ def main() -> None:
             with args.coherent_vars_log.open("a", encoding="utf-8") as f:
                 f.write(" ".join(coh_row) + "\n")
 
-            with args.forces_log.open("a", encoding="utf-8") as f:
-                for i, site in enumerate(sites):
-                    row_f = [
-                        str(step),
-                        f"{step * dt_fs:.6f}",
-                        str(i),
-                        site.site_type,
-                        f"{force_res.total[i, 0]:.10f}",
-                        f"{force_res.total[i, 1]:.10f}",
-                        f"{force_res.total[i, 2]:.10f}",
-                        f"{force_res.classical[i, 0]:.10f}",
-                        f"{force_res.classical[i, 1]:.10f}",
-                        f"{force_res.classical[i, 2]:.10f}",
-                        f"{force_res.trace[i, 0]:.10f}",
-                        f"{force_res.trace[i, 1]:.10f}",
-                        f"{force_res.trace[i, 2]:.10f}",
-                        f"{force_res.coherent[i, 0]:.10f}",
-                        f"{force_res.coherent[i, 1]:.10f}",
-                        f"{force_res.coherent[i, 2]:.10f}",
-                    ]
-                    f.write(" ".join(row_f) + "\n")
+            if write_force_logs:
+                with args.forces_log.open("a", encoding="utf-8") as f:
+                    for i, site in enumerate(sites):
+                        row_f = [
+                            str(step),
+                            f"{step * dt_fs:.6f}",
+                            str(i),
+                            site.site_type,
+                            f"{force_res.total[i, 0]:.10f}",
+                            f"{force_res.total[i, 1]:.10f}",
+                            f"{force_res.total[i, 2]:.10f}",
+                            f"{force_res.classical[i, 0]:.10f}",
+                            f"{force_res.classical[i, 1]:.10f}",
+                            f"{force_res.classical[i, 2]:.10f}",
+                            f"{force_res.trace[i, 0]:.10f}",
+                            f"{force_res.trace[i, 1]:.10f}",
+                            f"{force_res.trace[i, 2]:.10f}",
+                            f"{force_res.coherent[i, 0]:.10f}",
+                            f"{force_res.coherent[i, 1]:.10f}",
+                            f"{force_res.coherent[i, 2]:.10f}",
+                        ]
+                        f.write(" ".join(row_f) + "\n")
 
-            f_rt, f_rc, f_rr, f_rq, rab = projected_rab_force_components(sites, force_res)
-            with args.projected_force_log.open("a", encoding="utf-8") as f:
-                f.write(
-                    f"{step} {step * dt_fs:.6f} {rab:.10f} {f_rt:.10f} {f_rc:.10f} {f_rr:.10f} {f_rq:.10f}\n"
+                f_rt, f_rc, f_rr, f_rq, rab = projected_rab_force_components(sites, force_res)
+                with args.projected_force_log.open("a", encoding="utf-8") as f:
+                    f.write(
+                        f"{step} {step * dt_fs:.6f} {rab:.10f} {f_rt:.10f} {f_rc:.10f} {f_rr:.10f} {f_rq:.10f}\n"
+                    )
+                print(
+                    f"projF step={step} R_AB={rab:.6f} "
+                    f"Ftot={f_rt:.6f} Fclass={f_rc:.6f} Ftrace={f_rr:.6f} Fcoh={f_rq:.6f}"
                 )
-            print(
-                f"projF step={step} R_AB={rab:.6f} "
-                f"Ftot={f_rt:.6f} Fclass={f_rc:.6f} Ftrace={f_rr:.6f} Fcoh={f_rq:.6f}"
-            )
 
         if do_log_write:
             with args.energy_log.open("a", encoding="utf-8") as f:
@@ -1799,13 +1802,14 @@ def main() -> None:
     print(f"H_total: {eval_res.h_total:.10f} kcal/mol")
     print(f"Trajectory: {args.trajectory}")
     print(f"Energy log: {args.energy_log}")
-    if diagnostics_enabled:
+    if write_matrix_logs:
         print(f"Effective Hamiltonian log: {args.h_eff_log}")
         print(f"Coherent-state variables log: {args.coherent_vars_log}")
+    if write_force_logs:
         print(f"Forces log: {args.forces_log}")
         print(f"Projected R_AB force log: {args.projected_force_log}")
     else:
-        print("Diagnostics logs: disabled in production mode")
+        print("Heavy force diagnostics logs: disabled in production mode")
     if args.scan_rab:
         print(f"Frozen R_AB scan output: {args.scan_rab_output}")
         print(f"Frozen R_AB scan plot: {args.scan_rab_plot}")
