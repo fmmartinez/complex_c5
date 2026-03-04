@@ -164,7 +164,23 @@ def parse_args() -> argparse.Namespace:
         "--write-frequency",
         type=int,
         default=100,
-        help="Write/log stride in integration steps (default: 100).",
+        help="Trajectory XYZ write stride in integration steps (default: 100).",
+    )
+    parser.add_argument(
+        "--log-stride",
+        type=int,
+        default=None,
+        help="Text log write stride in integration steps (default: same as --write-frequency).",
+    )
+    parser.add_argument(
+        "--run-mode",
+        type=str,
+        choices=["debug", "production"],
+        default="debug",
+        help=(
+            "Run mode: 'debug' writes full diagnostics; "
+            "'production' writes only essential trajectory+energy logs (default: debug)."
+        ),
     )
     parser.add_argument(
         "--h-eff-log",
@@ -1433,6 +1449,14 @@ def run_frozen_rab_scan(
 def main() -> None:
     args = parse_args()
     use_numba = NUMBA_AVAILABLE and (not args.disable_numba)
+    if args.steps < 0:
+        raise ValueError("--steps must be >= 0.")
+    if args.write_frequency <= 0:
+        raise ValueError("--write-frequency must be > 0.")
+    if args.log_stride is not None and args.log_stride <= 0:
+        raise ValueError("--log-stride must be > 0 when provided.")
+    log_stride = args.log_stride if args.log_stride is not None else args.write_frequency
+    diagnostics_enabled = args.run_mode == "debug"
 
     sites, n_solvent_molecules = load_restart_snapshot(args.restart_input)
     model = load_diabatic_model(args.diabatic_json)
@@ -1448,47 +1472,6 @@ def main() -> None:
     q_bwd = rng.normal(loc=0.0, scale=coherent_sigma, size=model.n_states)
 
     prefactor = 0.5
-    header_cols = (
-        ["step", "time_fs"]
-        + matrix_element_labels("h_eff", model.n_states)
-        + matrix_element_labels("h_base", model.n_states)
-        + matrix_element_labels("h_dia", model.n_states)
-        + matrix_element_labels("v_coupling", model.n_states)
-        + ["tr_h_eff", "tr_h_base", "tr_h_dia", "tr_v_coupling"]
-    )
-    args.h_eff_log.write_text(" ".join(header_cols) + "\n", encoding="utf-8")
-    args.coherent_vars_log.write_text(
-        " ".join(["step", "time_fs"] + coherent_var_labels(model.n_states)) + "\n",
-        encoding="utf-8",
-    )
-    args.forces_log.write_text(
-        " ".join(
-            [
-                "step",
-                "time_fs",
-                "site_index",
-                "site_type",
-                "fx_total",
-                "fy_total",
-                "fz_total",
-                "fx_classical",
-                "fy_classical",
-                "fz_classical",
-                "fx_trace",
-                "fy_trace",
-                "fz_trace",
-                "fx_coherent",
-                "fy_coherent",
-                "fz_coherent",
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    args.projected_force_log.write_text(
-        "step time_fs R_AB F_R_total F_R_classical F_R_trace F_R_coherent\n",
-        encoding="utf-8",
-    )
 
     if args.scan_rab:
         run_frozen_rab_scan(
@@ -1578,6 +1561,48 @@ def main() -> None:
         return
 
     pair_idx = solvent_pair_indices(sites, n_solvent_molecules)
+    if diagnostics_enabled:
+        header_cols = (
+            ["step", "time_fs"]
+            + matrix_element_labels("h_eff", model.n_states)
+            + matrix_element_labels("h_base", model.n_states)
+            + matrix_element_labels("h_dia", model.n_states)
+            + matrix_element_labels("v_coupling", model.n_states)
+            + ["tr_h_eff", "tr_h_base", "tr_h_dia", "tr_v_coupling"]
+        )
+        args.h_eff_log.write_text(" ".join(header_cols) + "\n", encoding="utf-8")
+        args.coherent_vars_log.write_text(
+            " ".join(["step", "time_fs"] + coherent_var_labels(model.n_states)) + "\n",
+            encoding="utf-8",
+        )
+        args.forces_log.write_text(
+            " ".join(
+                [
+                    "step",
+                    "time_fs",
+                    "site_index",
+                    "site_type",
+                    "fx_total",
+                    "fy_total",
+                    "fz_total",
+                    "fx_classical",
+                    "fy_classical",
+                    "fz_classical",
+                    "fx_trace",
+                    "fy_trace",
+                    "fz_trace",
+                    "fx_coherent",
+                    "fy_coherent",
+                    "fz_coherent",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        args.projected_force_log.write_text(
+            "step time_fs R_AB F_R_total F_R_classical F_R_trace F_R_coherent\n",
+            encoding="utf-8",
+        )
     args.trajectory.write_text("", encoding="utf-8")
     args.energy_log.write_text(
         "step time_fs K_classical V_classical trace_term coherent_term H_fwd H_bwd H_total R_AB\n",
@@ -1607,7 +1632,10 @@ def main() -> None:
             use_numba=use_numba,
         )
 
-        if step % args.write_frequency == 0:
+        do_log_write = (step % log_stride) == 0
+        do_traj_write = (step % args.write_frequency) == 0
+
+        if do_log_write and diagnostics_enabled:
             tr_h_eff = float(np.trace(eval_res.h_eff))
             tr_h_base = float(np.trace(eval_res.h_base))
             tr_h_dia = float(np.trace(eval_res.h_dia))
@@ -1652,13 +1680,6 @@ def main() -> None:
                     ]
                     f.write(" ".join(row_f) + "\n")
 
-            with args.energy_log.open("a", encoding="utf-8") as f:
-                f.write(
-                    f"{step} {step * dt_fs:.6f} {eval_res.k_classical:.10f} {eval_res.v_classical:.10f} "
-                    f"{eval_res.trace_term:.10f} {eval_res.coherent_term:.10f} "
-                    f"{eval_res.h_fwd:.10f} {eval_res.h_bwd:.10f} {eval_res.h_total:.10f} {eval_res.r_ab:.10f}\n"
-                )
-
             f_rt, f_rc, f_rr, f_rq, rab = projected_rab_force_components(sites, force_res)
             with args.projected_force_log.open("a", encoding="utf-8") as f:
                 f.write(
@@ -1669,6 +1690,15 @@ def main() -> None:
                 f"Ftot={f_rt:.6f} Fclass={f_rc:.6f} Ftrace={f_rr:.6f} Fcoh={f_rq:.6f}"
             )
 
+        if do_log_write:
+            with args.energy_log.open("a", encoding="utf-8") as f:
+                f.write(
+                    f"{step} {step * dt_fs:.6f} {eval_res.k_classical:.10f} {eval_res.v_classical:.10f} "
+                    f"{eval_res.trace_term:.10f} {eval_res.coherent_term:.10f} "
+                    f"{eval_res.h_fwd:.10f} {eval_res.h_bwd:.10f} {eval_res.h_total:.10f} {eval_res.r_ab:.10f}\n"
+                )
+
+        if do_traj_write:
             append_xyz_frame(
                 args.trajectory,
                 sites,
@@ -1761,6 +1791,7 @@ def main() -> None:
     print(f"Coherent variable sampling: independent Gaussian N(0, 1), sigma={coherent_sigma:.10f}")
     print(f"Coherent sampling seed: {args.coherent_seed if args.coherent_seed is not None else 'random'}")
     print(f"Numba acceleration: {'enabled' if use_numba else 'disabled'}")
+    print(f"Run mode: {args.run_mode}")
     print(f"Force mode: {args.force_mode}")
     print(f"FD displacement: {args.fd_step_ang:.3e} Angstrom")
     print(f"H_fwd: {eval_res.h_fwd:.10f} kcal/mol")
@@ -1768,10 +1799,13 @@ def main() -> None:
     print(f"H_total: {eval_res.h_total:.10f} kcal/mol")
     print(f"Trajectory: {args.trajectory}")
     print(f"Energy log: {args.energy_log}")
-    print(f"Effective Hamiltonian log: {args.h_eff_log}")
-    print(f"Coherent-state variables log: {args.coherent_vars_log}")
-    print(f"Forces log: {args.forces_log}")
-    print(f"Projected R_AB force log: {args.projected_force_log}")
+    if diagnostics_enabled:
+        print(f"Effective Hamiltonian log: {args.h_eff_log}")
+        print(f"Coherent-state variables log: {args.coherent_vars_log}")
+        print(f"Forces log: {args.forces_log}")
+        print(f"Projected R_AB force log: {args.projected_force_log}")
+    else:
+        print("Diagnostics logs: disabled in production mode")
     if args.scan_rab:
         print(f"Frozen R_AB scan output: {args.scan_rab_output}")
         print(f"Frozen R_AB scan plot: {args.scan_rab_plot}")
@@ -1783,7 +1817,7 @@ def main() -> None:
         return
     print(
         f"Runtime controls (CLI): steps={args.steps}, dt_fs={args.dt_fs}, "
-        f"write_frequency={args.write_frequency}"
+        f"write_frequency={args.write_frequency}, log_stride={log_stride}"
     )
     print("FBTS propagation completed.")
 
