@@ -66,6 +66,8 @@ LJ_PARAMS: Dict[Tuple[str, str], Tuple[float, float]] = {
     ("B", "C1"): (3.5, 0.3974),
     ("B", "C2"): (3.5, 0.3974),
 }
+AHB_REP_A = 11.2
+AHB_REP_B = 7.1e13
 
 SITE_CODE = {"C1": 0, "C2": 1, "A": 2, "B": 3}
 
@@ -211,6 +213,12 @@ def parse_args() -> argparse.Namespace:
         help="Force-component log output path (default: fbts_forces.log).",
     )
     parser.add_argument(
+        "--projected-force-log",
+        type=Path,
+        default=Path("fbts_rab_force_projection.log"),
+        help="Projected R_AB force decomposition log path (default: fbts_rab_force_projection.log).",
+    )
+    parser.add_argument(
         "--trajectory",
         type=Path,
         default=Path("fbts_nve.xyz"),
@@ -226,6 +234,41 @@ def parse_args() -> argparse.Namespace:
         "--remove-com-momentum",
         action="store_true",
         help="Remove net linear center-of-mass momentum after each full integration step.",
+    )
+    parser.add_argument(
+        "--scan-rab",
+        action="store_true",
+        help="Run a frozen-geometry H_total(R_AB) diagnostic scan and write outputs.",
+    )
+    parser.add_argument(
+        "--scan-rab-min",
+        type=float,
+        default=2.4,
+        help="Minimum R_AB for frozen-geometry scan in Angstrom (default: 2.4).",
+    )
+    parser.add_argument(
+        "--scan-rab-max",
+        type=float,
+        default=3.0,
+        help="Maximum R_AB for frozen-geometry scan in Angstrom (default: 3.0).",
+    )
+    parser.add_argument(
+        "--scan-rab-step",
+        type=float,
+        default=0.01,
+        help="R_AB scan spacing in Angstrom (default: 0.01).",
+    )
+    parser.add_argument(
+        "--scan-rab-output",
+        type=Path,
+        default=Path("fbts_h_total_vs_rab.log"),
+        help="Frozen-geometry H_total(R_AB) scan output (default: fbts_h_total_vs_rab.log).",
+    )
+    parser.add_argument(
+        "--scan-rab-plot",
+        type=Path,
+        default=Path("fbts_h_total_vs_rab.png"),
+        help="Frozen-geometry H_total(R_AB) plot path (default: fbts_h_total_vs_rab.png).",
     )
     parser.add_argument(
         "--disable-numba",
@@ -428,6 +471,10 @@ def classical_potential_kcal_mol(sites: List[Site], n_solvent_molecules: int) ->
                 qi = CHARGE[si.site_type]
                 qj = CHARGE[sj.site_type]
                 potential += COULOMB_KCAL_MOL_ANG_E2 * qi * qj * inv_r
+
+            # Missing A-B repulsive term from V_AHB term1 moved into classical potential.
+            if (si.site_type == "A" and sj.site_type == "B") or (si.site_type == "B" and sj.site_type == "A"):
+                potential += AHB_REP_B * math.exp(-AHB_REP_A * r)
 
     return potential
 
@@ -752,7 +799,8 @@ def analytic_quantum_forces_kcal_mol_ang(
     a_fwd = np.outer(p_fwd, p_fwd) + np.outer(q_fwd, q_fwd)
     a_bwd = np.outer(p_bwd, p_bwd) + np.outer(q_bwd, q_bwd)
     a_avg = 0.5 * (a_fwd + a_bwd)
-    pref = 1.0 / (2.0 * HBAR_KCAL_MOL_PS)
+    # Dimensionless coherent variables: coherent energy prefactor is 1/2.
+    pref = 0.5
 
     forces_trace = np.zeros((n_sites, 3), dtype=float)
     forces_coherent = np.zeros((n_sites, 3), dtype=float)
@@ -1001,6 +1049,10 @@ def _classical_forces_numba(pos: np.ndarray, mol: np.ndarray, stype: np.ndarray,
                 qj = 0.25 if tj == 0 else -0.25
                 dUdr += -COULOMB_KCAL_MOL_ANG_E2 * qi * qj * inv_r * inv_r
 
+            # Missing A-B repulsive term from V_AHB term1 moved into classical potential.
+            if (ti == 2 and tj == 3) or (ti == 3 and tj == 2):
+                dUdr += -AHB_REP_A * AHB_REP_B * math.exp(-AHB_REP_A * r)
+
             if dUdr == 0.0:
                 continue
             scale = -dUdr * inv_r
@@ -1142,6 +1194,10 @@ def classical_forces_kcal_mol_ang(sites: List[Site], n_solvent_molecules: int, u
                 qj = CHARGE[sj.site_type]
                 dUdr += -COULOMB_KCAL_MOL_ANG_E2 * qi * qj * inv_r * inv_r
 
+            # Missing A-B repulsive term from V_AHB term1 moved into classical potential.
+            if (si.site_type == "A" and sj.site_type == "B") or (si.site_type == "B" and sj.site_type == "A"):
+                dUdr += -AHB_REP_A * AHB_REP_B * math.exp(-AHB_REP_A * r)
+
             if dUdr == 0.0:
                 continue
             scale = -dUdr * inv_r
@@ -1179,7 +1235,8 @@ def evaluate_hamiltonian(
     k_classical = kinetic_energy_classical_kcal_mol(sites)
     v_classical = classical_potential_kcal_mol(sites, n_solvent_molecules)
     trace_term = -float(np.trace(h_eff))
-    prefactor = 1.0 / (2.0 * HBAR_KCAL_MOL_PS)
+    # Dimensionless coherent variables: coherent energy prefactor is 1/2.
+    prefactor = 0.5
     coh_fwd = coherent_contraction(h_eff, p_fwd, q_fwd)
     coh_bwd = coherent_contraction(h_eff, p_bwd, q_bwd)
     coherent_term = prefactor * 0.5 * (coh_fwd + coh_bwd)
@@ -1281,6 +1338,98 @@ def rms_and_max_abs_diff(a: np.ndarray, b: np.ndarray) -> Tuple[float, float]:
     return rms, max_abs
 
 
+def projected_rab_force_components(sites: List[Site], force_res: ForceComponents) -> Tuple[float, float, float, float, float]:
+    idx_a, idx_b = _find_indices_ab(sites)
+    ra = np.asarray(sites[idx_a].position_angstrom, dtype=float)
+    rb = np.asarray(sites[idx_b].position_angstrom, dtype=float)
+    rab_vec = rb - ra
+    rab = float(np.linalg.norm(rab_vec))
+    if rab < 1e-12:
+        return 0.0, 0.0, 0.0, 0.0, rab
+    u = rab_vec / rab
+    f_total = float(np.dot(force_res.total[idx_b] - force_res.total[idx_a], u))
+    f_class = float(np.dot(force_res.classical[idx_b] - force_res.classical[idx_a], u))
+    f_trace = float(np.dot(force_res.trace[idx_b] - force_res.trace[idx_a], u))
+    f_coh = float(np.dot(force_res.coherent[idx_b] - force_res.coherent[idx_a], u))
+    return f_total, f_class, f_trace, f_coh, rab
+
+
+def build_rab_scan_values(rmin: float, rmax: float, rstep: float) -> List[float]:
+    values: List[float] = []
+    cur = rmin
+    while cur <= rmax + 1e-12:
+        values.append(float(cur))
+        cur += rstep
+    return values
+
+
+def run_frozen_rab_scan(
+    sites: List[Site],
+    n_solvent_molecules: int,
+    spline_data: DiabaticSplineData,
+    p_fwd: np.ndarray,
+    q_fwd: np.ndarray,
+    p_bwd: np.ndarray,
+    q_bwd: np.ndarray,
+    use_traceless: bool,
+    use_numba: bool,
+    rmin: float,
+    rmax: float,
+    rstep: float,
+    out_path: Path,
+    plot_path: Path,
+) -> None:
+    if rstep <= 0.0:
+        raise ValueError("--scan-rab-step must be positive.")
+    if rmax < rmin:
+        raise ValueError("--scan-rab-max must be >= --scan-rab-min.")
+
+    base_sites = clone_sites(sites)
+    idx_a, idx_b = _find_indices_ab(base_sites)
+    ra = np.asarray(base_sites[idx_a].position_angstrom, dtype=float)
+    rb = np.asarray(base_sites[idx_b].position_angstrom, dtype=float)
+    axis = rb - ra
+    axis_norm = float(np.linalg.norm(axis))
+    if axis_norm < 1e-12:
+        raise ValueError("Cannot run R_AB scan: initial A-B distance is too small.")
+    u0 = axis / axis_norm
+
+    values = build_rab_scan_values(rmin, rmax, rstep)
+    out_path.write_text("R_AB H_total H_fwd H_bwd K_classical V_classical trace_term coherent_term was_clamped\n", encoding="utf-8")
+
+    for rab_target in values:
+        s = clone_sites(base_sites)
+        s[idx_b].position_angstrom[0] = float(ra[0] + rab_target * u0[0])
+        s[idx_b].position_angstrom[1] = float(ra[1] + rab_target * u0[1])
+        s[idx_b].position_angstrom[2] = float(ra[2] + rab_target * u0[2])
+
+        ev = evaluate_hamiltonian(
+            s, n_solvent_molecules, spline_data, p_fwd, q_fwd, p_bwd, q_bwd, use_traceless, use_numba
+        )
+        with out_path.open("a", encoding="utf-8") as f:
+            f.write(
+                f"{rab_target:.8f} {ev.h_total:.12f} {ev.h_fwd:.12f} {ev.h_bwd:.12f} "
+                f"{ev.k_classical:.12f} {ev.v_classical:.12f} {ev.trace_term:.12f} {ev.coherent_term:.12f} "
+                f"{1 if ev.was_clamped else 0}\n"
+            )
+
+    try:
+        import matplotlib.pyplot as plt
+        data = np.loadtxt(out_path, skiprows=1)
+        if data.ndim == 1 and data.shape[0] >= 2:
+            data = data.reshape(1, -1)
+        plt.figure(figsize=(7, 5))
+        plt.plot(data[:, 0], data[:, 1], linewidth=1.5, label="H_total")
+        plt.xlabel(r"$R_{AB}$ ($\AA$)")
+        plt.ylabel("Energy (kcal/mol)")
+        plt.title("Frozen-Geometry FBTS Energy Scan")
+        plt.tight_layout()
+        plt.savefig(plot_path, dpi=180)
+        plt.close()
+    except Exception:
+        pass
+
+
 def main() -> None:
     args = parse_args()
     use_numba = NUMBA_AVAILABLE and (not args.disable_numba)
@@ -1290,14 +1439,15 @@ def main() -> None:
     n_grid = infer_diabatic_grid_size(model)
     spline_data = build_diabatic_spline_data(model)
 
-    coherent_sigma = math.sqrt(HBAR_KCAL_MOL_PS / 2.0)
+    # Dimensionless coherent variables sampled from N(0, 1).
+    coherent_sigma = 1.0
     rng = np.random.default_rng(args.coherent_seed)
     p_fwd = rng.normal(loc=0.0, scale=coherent_sigma, size=model.n_states)
     q_fwd = rng.normal(loc=0.0, scale=coherent_sigma, size=model.n_states)
     p_bwd = rng.normal(loc=0.0, scale=coherent_sigma, size=model.n_states)
     q_bwd = rng.normal(loc=0.0, scale=coherent_sigma, size=model.n_states)
 
-    prefactor = 1.0 / (2.0 * HBAR_KCAL_MOL_PS)
+    prefactor = 0.5
     header_cols = (
         ["step", "time_fs"]
         + matrix_element_labels("h_eff", model.n_states)
@@ -1335,6 +1485,28 @@ def main() -> None:
         + "\n",
         encoding="utf-8",
     )
+    args.projected_force_log.write_text(
+        "step time_fs R_AB F_R_total F_R_classical F_R_trace F_R_coherent\n",
+        encoding="utf-8",
+    )
+
+    if args.scan_rab:
+        run_frozen_rab_scan(
+            sites=sites,
+            n_solvent_molecules=n_solvent_molecules,
+            spline_data=spline_data,
+            p_fwd=p_fwd,
+            q_fwd=q_fwd,
+            p_bwd=p_bwd,
+            q_bwd=q_bwd,
+            use_traceless=args.traceless_diabatic,
+            use_numba=use_numba,
+            rmin=args.scan_rab_min,
+            rmax=args.scan_rab_max,
+            rstep=args.scan_rab_step,
+            out_path=args.scan_rab_output,
+            plot_path=args.scan_rab_plot,
+        )
 
     eval_res = evaluate_hamiltonian(
         sites, n_solvent_molecules, spline_data, p_fwd, q_fwd, p_bwd, q_bwd, args.traceless_diabatic, use_numba
@@ -1414,7 +1586,8 @@ def main() -> None:
 
     dt_fs = args.dt_fs
     dt_ps = dt_fs * 1.0e-3
-    pq_fac = dt_ps / HBAR_KCAL_MOL_PS
+    # Dimensionless coherent propagation: no explicit hbar in p/q update factors.
+    pq_fac = dt_ps
 
     for step in range(args.steps + 1):
         eval_res = evaluate_hamiltonian(
@@ -1485,6 +1658,16 @@ def main() -> None:
                     f"{eval_res.trace_term:.10f} {eval_res.coherent_term:.10f} "
                     f"{eval_res.h_fwd:.10f} {eval_res.h_bwd:.10f} {eval_res.h_total:.10f} {eval_res.r_ab:.10f}\n"
                 )
+
+            f_rt, f_rc, f_rr, f_rq, rab = projected_rab_force_components(sites, force_res)
+            with args.projected_force_log.open("a", encoding="utf-8") as f:
+                f.write(
+                    f"{step} {step * dt_fs:.6f} {rab:.10f} {f_rt:.10f} {f_rc:.10f} {f_rr:.10f} {f_rq:.10f}\n"
+                )
+            print(
+                f"projF step={step} R_AB={rab:.6f} "
+                f"Ftot={f_rt:.6f} Fclass={f_rc:.6f} Ftrace={f_rr:.6f} Fcoh={f_rq:.6f}"
+            )
 
             append_xyz_frame(
                 args.trajectory,
@@ -1574,8 +1757,8 @@ def main() -> None:
     print(f"Tr(h_base): {trace_h_base:.10f} kcal/mol")
     print(f"Tr(V_coupling): {trace_v_coupling:.10f} kcal/mol")
     print(f"Tr(h_eff): {trace_h_eff:.10f} kcal/mol")
-    print(f"FBTS prefactor 1/(2*hbar): {prefactor:.10f} (ps/(kcal/mol))")
-    print(f"Coherent variable sampling: independent Gaussian N(0, hbar/2), sigma={coherent_sigma:.10f}")
+    print(f"FBTS coherent energy prefactor: {prefactor:.10f}")
+    print(f"Coherent variable sampling: independent Gaussian N(0, 1), sigma={coherent_sigma:.10f}")
     print(f"Coherent sampling seed: {args.coherent_seed if args.coherent_seed is not None else 'random'}")
     print(f"Numba acceleration: {'enabled' if use_numba else 'disabled'}")
     print(f"Force mode: {args.force_mode}")
@@ -1588,6 +1771,10 @@ def main() -> None:
     print(f"Effective Hamiltonian log: {args.h_eff_log}")
     print(f"Coherent-state variables log: {args.coherent_vars_log}")
     print(f"Forces log: {args.forces_log}")
+    print(f"Projected R_AB force log: {args.projected_force_log}")
+    if args.scan_rab:
+        print(f"Frozen R_AB scan output: {args.scan_rab_output}")
+        print(f"Frozen R_AB scan plot: {args.scan_rab_plot}")
     if eval_res.was_clamped:
         print(
             "R_AB is outside diabatic tabulation range. Values were clamped to edge for evaluation; "
