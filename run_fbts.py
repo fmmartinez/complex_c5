@@ -201,6 +201,12 @@ def parse_args() -> argparse.Namespace:
         help="RNG seed for coherent-state variable sampling (default: random entropy).",
     )
     parser.add_argument(
+        "--initial-diabatic-state",
+        type=int,
+        default=1,
+        help="Initial occupied diabatic state index (1-based, default: 1).",
+    )
+    parser.add_argument(
         "--traceless-diabatic",
         action="store_true",
         help="Use traceless transformed diabatic matrix as Hamiltonian base before adding coupling.",
@@ -245,6 +251,18 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=Path("fbts_energy.log"),
         help="FBTS energy log output path (default: fbts_energy.log).",
+    )
+    parser.add_argument(
+        "--observables-log",
+        type=Path,
+        default=Path("fbts_observables.log"),
+        help="FBTS observables log output path (default: fbts_observables.log).",
+    )
+    parser.add_argument(
+        "--populations-log",
+        type=Path,
+        default=Path("fbts_populations.log"),
+        help="FBTS diabatic population estimator log output path (default: fbts_populations.log).",
     )
     parser.add_argument(
         "--remove-com-momentum",
@@ -1370,6 +1388,71 @@ def projected_rab_force_components(sites: List[Site], force_res: ForceComponents
     return f_total, f_class, f_trace, f_coh, rab
 
 
+def compute_classical_observables(sites: List[Site], n_solvent_molecules: int) -> Tuple[float, float]:
+    idx_a, idx_b = _find_indices_ab(sites)
+    ra = np.asarray(sites[idx_a].position_angstrom, dtype=float)
+    rb = np.asarray(sites[idx_b].position_angstrom, dtype=float)
+    rab_vec = rb - ra
+    rab = float(np.linalg.norm(rab_vec))
+    if rab < 1e-12:
+        raise ValueError("A-B distance is too small to define solvent polarization probe points.")
+    u_ab = rab_vec / rab
+
+    s1 = ra + 1.0 * u_ab
+    s2 = ra + 1.6 * u_ab
+
+    e_spol = 0.0
+    solvent_mass = 0.0
+    solvent_mass_pos = np.zeros(3, dtype=float)
+    for site in sites:
+        if site.molecule_id >= n_solvent_molecules or site.site_type not in {"C1", "C2"}:
+            continue
+        ri = np.asarray(site.position_angstrom, dtype=float)
+        qi = CHARGE[site.site_type]
+
+        d1 = float(np.linalg.norm(ri - s1))
+        d2 = float(np.linalg.norm(ri - s2))
+        if d1 < 1e-12 or d2 < 1e-12:
+            raise ValueError("Solvent site overlaps with polarization probe point; observable is singular.")
+        e_spol += qi * ((1.0 / d1) - (1.0 / d2))
+
+        solvent_mass += site.mass_amu
+        solvent_mass_pos += site.mass_amu * ri
+
+    if solvent_mass <= 0.0:
+        raise ValueError("No solvent C1/C2 sites found to compute solvent COM.")
+    com_solvent = solvent_mass_pos / solvent_mass
+
+    m_a = sites[idx_a].mass_amu
+    m_b = sites[idx_b].mass_amu
+    com_ab = (m_a * ra + m_b * rb) / (m_a + m_b)
+    d_com = float(np.linalg.norm(com_solvent - com_ab))
+    return e_spol, d_com
+
+
+def fbts_identity_estimator(p_fwd: np.ndarray, q_fwd: np.ndarray, p_bwd: np.ndarray, q_bwd: np.ndarray) -> complex:
+    z_fwd = q_fwd.astype(np.complex128) - 1j * p_fwd.astype(np.complex128)
+    z_bwd = q_bwd.astype(np.complex128) + 1j * p_bwd.astype(np.complex128)
+    return complex(np.sum(z_fwd * z_bwd))
+
+
+def fbts_observable_prefactor_weight(
+    p_fwd0: np.ndarray, q_fwd0: np.ndarray, p_bwd0: np.ndarray, q_bwd0: np.ndarray, state_index_0based: int
+) -> complex:
+    k = state_index_0based
+    return complex((q_fwd0[k] + 1j * p_fwd0[k]) * (q_bwd0[k] - 1j * p_bwd0[k]) / 4.0)
+
+
+def fbts_population_estimators_all(
+    p_fwd: np.ndarray,
+    q_fwd: np.ndarray,
+    p_bwd: np.ndarray,
+    q_bwd: np.ndarray,
+    prefactor: complex,
+) -> np.ndarray:
+    return prefactor * (q_fwd - 1j * p_fwd) * (q_bwd + 1j * p_bwd)
+
+
 def build_rab_scan_values(rmin: float, rmax: float, rstep: float) -> List[float]:
     values: List[float] = []
     cur = rmin
@@ -1471,6 +1554,18 @@ def main() -> None:
     q_fwd = rng.normal(loc=0.0, scale=coherent_sigma, size=model.n_states)
     p_bwd = rng.normal(loc=0.0, scale=coherent_sigma, size=model.n_states)
     q_bwd = rng.normal(loc=0.0, scale=coherent_sigma, size=model.n_states)
+    p_fwd0 = p_fwd.copy()
+    q_fwd0 = q_fwd.copy()
+    p_bwd0 = p_bwd.copy()
+    q_bwd0 = q_bwd.copy()
+
+    init_state_1based = args.initial_diabatic_state
+    if init_state_1based < 1 or init_state_1based > model.n_states:
+        raise ValueError(
+            f"--initial-diabatic-state must be in [1, {model.n_states}], got {init_state_1based}."
+        )
+    init_state_0based = init_state_1based - 1
+    obs_weight = fbts_observable_prefactor_weight(p_fwd0, q_fwd0, p_bwd0, q_bwd0, init_state_0based)
 
     prefactor = 0.5
 
@@ -1610,6 +1705,17 @@ def main() -> None:
         "step time_fs K_classical V_classical trace_term coherent_term H_fwd H_bwd H_total R_AB\n",
         encoding="utf-8",
     )
+    args.observables_log.write_text(
+        "step time_fs E_spol_classical d_com_classical "
+        "fbts_identity_estimator_re fbts_identity_estimator_im "
+        "weighted_fbts_identity_estimator_re weighted_fbts_identity_estimator_im\n",
+        encoding="utf-8",
+    )
+    pop_header = ["step", "time_fs"]
+    for l in range(model.n_states):
+        pop_header.append(f"pop_{l + 1}_re")
+        pop_header.append(f"pop_{l + 1}_im")
+    args.populations_log.write_text(" ".join(pop_header) + "\n", encoding="utf-8")
 
     dt_fs = args.dt_fs
     dt_ps = dt_fs * 1.0e-3
@@ -1700,6 +1806,22 @@ def main() -> None:
                     f"{eval_res.trace_term:.10f} {eval_res.coherent_term:.10f} "
                     f"{eval_res.h_fwd:.10f} {eval_res.h_bwd:.10f} {eval_res.h_total:.10f} {eval_res.r_ab:.10f}\n"
                 )
+            e_spol_classical, d_com_classical = compute_classical_observables(sites, n_solvent_molecules)
+            ident = fbts_identity_estimator(p_fwd, q_fwd, p_bwd, q_bwd)
+            weighted_ident = obs_weight * ident
+            with args.observables_log.open("a", encoding="utf-8") as f:
+                f.write(
+                    f"{step} {step * dt_fs:.6f} {e_spol_classical:.10f} {d_com_classical:.10f} "
+                    f"{ident.real:.10f} {ident.imag:.10f} "
+                    f"{weighted_ident.real:.10f} {weighted_ident.imag:.10f}\n"
+                )
+            pop_all = fbts_population_estimators_all(p_fwd, q_fwd, p_bwd, q_bwd, obs_weight)
+            with args.populations_log.open("a", encoding="utf-8") as f:
+                row = [str(step), f"{step * dt_fs:.6f}"]
+                for val in pop_all:
+                    row.append(f"{float(np.real(val)):.10f}")
+                    row.append(f"{float(np.imag(val)):.10f}")
+                f.write(" ".join(row) + "\n")
 
         if do_traj_write:
             append_xyz_frame(
@@ -1793,6 +1915,8 @@ def main() -> None:
     print(f"FBTS coherent energy prefactor: {prefactor:.10f}")
     print(f"Coherent variable sampling: independent Gaussian N(0, 1), sigma={coherent_sigma:.10f}")
     print(f"Coherent sampling seed: {args.coherent_seed if args.coherent_seed is not None else 'random'}")
+    print(f"Initial diabatic state (1-based): {init_state_1based}")
+    print(f"Observable prefactor weight: {obs_weight.real:.10f}{obs_weight.imag:+.10f}j")
     print(f"Numba acceleration: {'enabled' if use_numba else 'disabled'}")
     print(f"Run mode: {args.run_mode}")
     print(f"Force mode: {args.force_mode}")
@@ -1802,6 +1926,8 @@ def main() -> None:
     print(f"H_total: {eval_res.h_total:.10f} kcal/mol")
     print(f"Trajectory: {args.trajectory}")
     print(f"Energy log: {args.energy_log}")
+    print(f"Observables log: {args.observables_log}")
+    print(f"Populations log: {args.populations_log}")
     if write_matrix_logs:
         print(f"Effective Hamiltonian log: {args.h_eff_log}")
         print(f"Coherent-state variables log: {args.coherent_vars_log}")
