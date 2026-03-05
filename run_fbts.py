@@ -1549,7 +1549,11 @@ def main() -> None:
 
     # Dimensionless coherent variables sampled from N(0, 1).
     coherent_sigma = 1.0
-    rng = np.random.default_rng(args.coherent_seed)
+    if args.coherent_seed is None:
+        coherent_seed_used = int(np.random.SeedSequence().generate_state(1, dtype=np.uint64)[0])
+    else:
+        coherent_seed_used = int(args.coherent_seed)
+    rng = np.random.default_rng(coherent_seed_used)
     p_fwd = rng.normal(loc=0.0, scale=coherent_sigma, size=model.n_states)
     q_fwd = rng.normal(loc=0.0, scale=coherent_sigma, size=model.n_states)
     p_bwd = rng.normal(loc=0.0, scale=coherent_sigma, size=model.n_states)
@@ -1914,7 +1918,7 @@ def main() -> None:
     print(f"Tr(h_eff): {trace_h_eff:.10f} kcal/mol")
     print(f"FBTS coherent energy prefactor: {prefactor:.10f}")
     print(f"Coherent variable sampling: independent Gaussian N(0, 1), sigma={coherent_sigma:.10f}")
-    print(f"Coherent sampling seed: {args.coherent_seed if args.coherent_seed is not None else 'random'}")
+    print(f"Coherent sampling seed: {coherent_seed_used}")
     print(f"Initial diabatic state (1-based): {init_state_1based}")
     print(f"Observable prefactor weight: {obs_weight.real:.10f}{obs_weight.imag:+.10f}j")
     print(f"Numba acceleration: {'enabled' if use_numba else 'disabled'}")
