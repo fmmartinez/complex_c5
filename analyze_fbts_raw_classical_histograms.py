@@ -96,12 +96,39 @@ def parse_args() -> argparse.Namespace:
         help="Number of grid points per axis for 2D KDE outputs (default: 120).",
     )
     parser.add_argument(
-        "--dcom-max-2d",
+        "--dcom-plot-min",
+        type=float,
+        default=-15.0,
+        help=(
+            "Lower d_com cutoff (Angstrom) applied to d_com-related hist/KDE plots "
+            "(1D d_com, d_com vs R_AB, d_com vs E_spol). Default: -15.0."
+        ),
+    )
+    parser.add_argument(
+        "--dcom-plot-max",
         type=float,
         default=15.0,
         help=(
-            "Upper d_com cutoff (Angstrom) applied only to 2D maps with d_com "
-            "(d_com vs R_AB and d_com vs E_spol). Default: 15.0."
+            "Upper d_com cutoff (Angstrom) applied to d_com-related hist/KDE plots "
+            "(1D d_com, d_com vs R_AB, d_com vs E_spol). Default: 15.0."
+        ),
+    )
+    parser.add_argument(
+        "--rab-plot-min",
+        type=float,
+        default=-5.0,
+        help=(
+            "Lower R_AB cutoff (Angstrom) applied to R_AB-related hist/KDE plots "
+            "(1D R_AB, E_spol vs R_AB, d_com vs R_AB). Default: -5.0."
+        ),
+    )
+    parser.add_argument(
+        "--rab-plot-max",
+        type=float,
+        default=5.0,
+        help=(
+            "Upper R_AB cutoff (Angstrom) applied to R_AB-related hist/KDE plots "
+            "(1D R_AB, E_spol vs R_AB, d_com vs R_AB). Default: 5.0."
         ),
     )
     return parser.parse_args()
@@ -142,10 +169,15 @@ def read_whitespace_columns(path: Path) -> np.ndarray:
     return data
 
 
-def aggregate_values(run_dirs: Iterable[Path]) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int, int, int]:
+def aggregate_values(
+    run_dirs: Iterable[Path],
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int, int]:
     rab_vals: List[np.ndarray] = []
     spol_vals: List[np.ndarray] = []
     dcom_vals: List[np.ndarray] = []
+    rab_vals_w: List[np.ndarray] = []
+    spol_vals_w: List[np.ndarray] = []
+    dcom_vals_w: List[np.ndarray] = []
 
     runs_used = 0
     energy_rows = 0
@@ -163,22 +195,37 @@ def aggregate_values(run_dirs: Iterable[Path]) -> Tuple[np.ndarray, np.ndarray, 
             continue
         if energy.shape[1] < 10:
             raise ValueError(f"{energy_path} has fewer than 10 columns.")
-        if obs.shape[1] < 4:
-            raise ValueError(f"{obs_path} has fewer than 4 columns.")
+        if obs.shape[1] < 7:
+            raise ValueError(f"{obs_path} has fewer than 7 columns.")
+        if energy.shape[0] != obs.shape[0]:
+            raise ValueError(
+                f"Row mismatch between {energy_path} and {obs_path}: "
+                f"{energy.shape[0]} vs {obs.shape[0]}"
+            )
 
         # Column numbering requested by user is 1-based:
         # - R_AB in column 10 (index 9)
         # - E_spol_classical in column 3 (index 2)
         # - d_com_classical in column 4 (index 3)
-        rab_vals.append(energy[:, 9])
-        spol_vals.append(obs[:, 2])
-        dcom_vals.append(obs[:, 3])
+        w_re = obs[:, 6]
+        rab = energy[:, 9]
+        spol = obs[:, 2]
+        dcom = obs[:, 3]
+        rab_vals.append(rab)
+        spol_vals.append(spol)
+        dcom_vals.append(dcom)
+        rab_vals_w.append(rab * w_re)
+        spol_vals_w.append(spol * w_re)
+        dcom_vals_w.append(dcom * w_re)
         runs_used += 1
         energy_rows += energy.shape[0]
         obs_rows += obs.shape[0]
 
     if runs_used == 0:
         return (
+            np.array([], dtype=float),
+            np.array([], dtype=float),
+            np.array([], dtype=float),
             np.array([], dtype=float),
             np.array([], dtype=float),
             np.array([], dtype=float),
@@ -191,6 +238,9 @@ def aggregate_values(run_dirs: Iterable[Path]) -> Tuple[np.ndarray, np.ndarray, 
         np.concatenate(rab_vals),
         np.concatenate(spol_vals),
         np.concatenate(dcom_vals),
+        np.concatenate(rab_vals_w),
+        np.concatenate(spol_vals_w),
+        np.concatenate(dcom_vals_w),
         runs_used,
         energy_rows,
         obs_rows,
@@ -401,7 +451,7 @@ def maybe_plot_2d_hist_and_kde(
 
 
 def write_summary(
-    output_dir: Path,
+    out_path: Path,
     stats: AggregationStats,
     batch_dirs: List[Path],
     bins: int,
@@ -419,9 +469,17 @@ def write_summary(
     bw2d_desp_y: float,
     n2d_dcom_vs_rab: int,
     n2d_dcom_vs_espol: int,
-    dcom_max_2d: float,
+    n1d_rab: int,
+    n2d_espol_vs_rab: int,
+    n1d_dcom: int,
+    rab_plot_min: float,
+    rab_plot_max: float,
+    dcom_plot_min: float,
+    dcom_plot_max: float,
+    dataset_label: str,
 ) -> None:
     lines = [
+        f"dataset {dataset_label}",
         f"batches_used {stats.batches_used}",
         f"runs_used {stats.runs_used}",
         f"energy_rows {stats.energy_rows}",
@@ -439,13 +497,19 @@ def write_summary(
         f"kde2d_bandwidth_dcom_vs_rab_y {bw2d_drab_y}",
         f"kde2d_bandwidth_dcom_vs_espol_x {bw2d_desp_x}",
         f"kde2d_bandwidth_dcom_vs_espol_y {bw2d_desp_y}",
+        f"n1d_points_rab {n1d_rab}",
+        f"n2d_points_espol_vs_rab {n2d_espol_vs_rab}",
+        f"n1d_points_dcom {n1d_dcom}",
         f"n2d_points_dcom_vs_rab {n2d_dcom_vs_rab}",
         f"n2d_points_dcom_vs_espol {n2d_dcom_vs_espol}",
-        f"dcom_max_2d {dcom_max_2d}",
+        f"rab_plot_min {rab_plot_min}",
+        f"rab_plot_max {rab_plot_max}",
+        f"dcom_plot_min {dcom_plot_min}",
+        f"dcom_plot_max {dcom_plot_max}",
         "batch_paths",
     ]
     lines.extend(str(p) for p in batch_dirs)
-    (output_dir / "summary.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def main() -> None:
@@ -460,8 +524,10 @@ def main() -> None:
         raise ValueError("--kde-grid-points-2d must be > 1.")
     if args.kde_bandwidth is not None and args.kde_bandwidth <= 0.0:
         raise ValueError("--kde-bandwidth must be > 0 when provided.")
-    if args.dcom_max_2d <= 0.0:
-        raise ValueError("--dcom-max-2d must be > 0.")
+    if args.rab_plot_min >= args.rab_plot_max:
+        raise ValueError("--rab-plot-min must be < --rab-plot-max.")
+    if args.dcom_plot_min >= args.dcom_plot_max:
+        raise ValueError("--dcom-plot-min must be < --dcom-plot-max.")
 
     root = args.root.resolve()
     batch_dirs = resolve_batch_paths(root, args.batches)
@@ -474,143 +540,227 @@ def main() -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     run_dirs = list(iter_completed_run_dirs(batch_dirs))
-    rab, spol, dcom, runs_used, energy_rows, obs_rows = aggregate_values(run_dirs)
+    rab, spol, dcom, rab_w, spol_w, dcom_w, runs_used, energy_rows, obs_rows = aggregate_values(run_dirs)
     if runs_used == 0:
         raise RuntimeError("No usable completed runs found in the selected batch directories.")
-
-    write_histogram_data(rab, args.bins, output_dir / "hist_rab.dat", "R_AB")
-    write_histogram_data(spol, args.bins, output_dir / "hist_espol_classical.dat", "E_spol_classical")
-    write_histogram_data(dcom, args.bins, output_dir / "hist_dcom_classical.dat", "d_com_classical")
-    rab_x, rab_y, bw_rab = write_kde_data(rab, output_dir / "kde_rab.dat", args.kde_grid_points, args.kde_bandwidth)
-    spol_x, spol_y, bw_spol = write_kde_data(
-        spol, output_dir / "kde_espol_classical.dat", args.kde_grid_points, args.kde_bandwidth
-    )
-    dcom_x, dcom_y, bw_dcom = write_kde_data(
-        dcom, output_dir / "kde_dcom_classical.dat", args.kde_grid_points, args.kde_bandwidth
-    )
-    # Apply d_com upper cutoff only to 2D maps involving d_com.
-    dcom_mask = dcom <= args.dcom_max_2d
-    rab_cut = rab[dcom_mask]
-    dcom_cut = dcom[dcom_mask]
-    spol_cut = spol[dcom_mask]
-    if rab_cut.size == 0 or dcom_cut.size == 0 or spol_cut.size == 0:
-        raise RuntimeError(
-            "No data left after applying --dcom-max-2d cutoff; increase the cutoff value."
-        )
-
-    _, _, _ = write_histogram2d_data(
-        rab, spol, args.bins_2d, output_dir / "hist2d_espol_vs_rab.dat", "R_AB", "E_spol_classical"
-    )
-    _, _, _ = write_histogram2d_data(
-        rab_cut, dcom_cut, args.bins_2d, output_dir / "hist2d_dcom_vs_rab.dat", "R_AB", "d_com_classical"
-    )
-    _, _, _ = write_histogram2d_data(
-        spol_cut, dcom_cut, args.bins_2d, output_dir / "hist2d_dcom_vs_espol.dat", "E_spol_classical", "d_com_classical"
-    )
-    erab_xg, erab_yg, erab_den, bw2d_erab_x, bw2d_erab_y = write_kde2d_data(
-        rab, spol, output_dir / "kde2d_espol_vs_rab.dat", args.kde_grid_points_2d, args.kde_bandwidth
-    )
-    drab_xg, drab_yg, drab_den, bw2d_drab_x, bw2d_drab_y = write_kde2d_data(
-        rab_cut, dcom_cut, output_dir / "kde2d_dcom_vs_rab.dat", args.kde_grid_points_2d, args.kde_bandwidth
-    )
-    desp_xg, desp_yg, desp_den, bw2d_desp_x, bw2d_desp_y = write_kde2d_data(
-        spol_cut, dcom_cut, output_dir / "kde2d_dcom_vs_espol.dat", args.kde_grid_points_2d, args.kde_bandwidth
-    )
-
-    if not args.no_plots:
-        maybe_plot_histograms(
-            output_dir,
-            rab,
-            spol,
-            dcom,
-            args.bins,
-            rab_kde=(rab_x, rab_y),
-            spol_kde=(spol_x, spol_y),
-            dcom_kde=(dcom_x, dcom_y),
-        )
-        maybe_plot_2d_hist_and_kde(
-            output_dir=output_dir,
-            x=rab,
-            y=spol,
-            bins_2d=args.bins_2d,
-            x_grid=erab_xg,
-            y_grid=erab_yg,
-            kde_density=erab_den,
-            x_label="R_AB (Angstrom)",
-            y_label="E_spol_classical (e/Angstrom)",
-            title="2D Raw Histogram + KDE Contours: E_spol vs R_AB",
-            out_name="hist2d_espol_vs_rab.png",
-        )
-        maybe_plot_2d_hist_and_kde(
-            output_dir=output_dir,
-            x=rab_cut,
-            y=dcom_cut,
-            bins_2d=args.bins_2d,
-            x_grid=drab_xg,
-            y_grid=drab_yg,
-            kde_density=drab_den,
-            x_label="R_AB (Angstrom)",
-            y_label="d_com_classical (Angstrom)",
-            title="2D Raw Histogram + KDE Contours: d_com vs R_AB",
-            out_name="hist2d_dcom_vs_rab.png",
-        )
-        maybe_plot_2d_hist_and_kde(
-            output_dir=output_dir,
-            x=spol_cut,
-            y=dcom_cut,
-            bins_2d=args.bins_2d,
-            x_grid=desp_xg,
-            y_grid=desp_yg,
-            kde_density=desp_den,
-            x_label="E_spol_classical (e/Angstrom)",
-            y_label="d_com_classical (Angstrom)",
-            title="2D Raw Histogram + KDE Contours: d_com vs E_spol",
-            out_name="hist2d_dcom_vs_espol.png",
-        )
-
     stats = AggregationStats(
         batches_used=len(batch_dirs),
         runs_used=runs_used,
         energy_rows=energy_rows,
         observables_rows=obs_rows,
     )
-    write_summary(
-        output_dir=output_dir,
-        stats=stats,
-        batch_dirs=batch_dirs,
-        bins=args.bins,
-        n_rab=rab.size,
-        n_spol=spol.size,
-        n_dcom=dcom.size,
-        bw_rab=bw_rab,
-        bw_spol=bw_spol,
-        bw_dcom=bw_dcom,
-        bw2d_erab_x=bw2d_erab_x,
-        bw2d_erab_y=bw2d_erab_y,
-        bw2d_drab_x=bw2d_drab_x,
-        bw2d_drab_y=bw2d_drab_y,
-        bw2d_desp_x=bw2d_desp_x,
-        bw2d_desp_y=bw2d_desp_y,
-        n2d_dcom_vs_rab=rab_cut.size,
-        n2d_dcom_vs_espol=spol_cut.size,
-        dcom_max_2d=args.dcom_max_2d,
-    )
 
-    print("Raw classical aggregation completed.")
+    datasets = [
+        ("raw", rab, spol, dcom),
+        ("weighted", rab_w, spol_w, dcom_w),
+    ]
+
+    for suffix, rab_s, spol_s, dcom_s in datasets:
+        rab_mask_1d = (rab_s >= args.rab_plot_min) & (rab_s <= args.rab_plot_max)
+        rab_cut_1d = rab_s[rab_mask_1d]
+        if rab_cut_1d.size == 0:
+            raise RuntimeError(
+                f"No {suffix} R_AB values inside plotting window "
+                f"[{args.rab_plot_min}, {args.rab_plot_max}] Angstrom."
+            )
+        write_histogram_data(rab_cut_1d, args.bins, output_dir / f"hist_rab_{suffix}.dat", f"R_AB_{suffix}")
+        write_histogram_data(
+            spol_s, args.bins, output_dir / f"hist_espol_classical_{suffix}.dat", f"E_spol_classical_{suffix}"
+        )
+
+        dcom_mask = (dcom_s >= args.dcom_plot_min) & (dcom_s <= args.dcom_plot_max)
+        dcom_cut = dcom_s[dcom_mask]
+        if dcom_cut.size == 0:
+            raise RuntimeError(
+                f"No {suffix} d_com values inside plotting window "
+                f"[{args.dcom_plot_min}, {args.dcom_plot_max}] Angstrom."
+            )
+        write_histogram_data(
+            dcom_cut, args.bins, output_dir / f"hist_dcom_classical_{suffix}.dat", f"d_com_classical_{suffix}"
+        )
+
+        rab_x, rab_y, bw_rab = write_kde_data(
+            rab_cut_1d, output_dir / f"kde_rab_{suffix}.dat", args.kde_grid_points, args.kde_bandwidth
+        )
+        spol_x, spol_y, bw_spol = write_kde_data(
+            spol_s, output_dir / f"kde_espol_classical_{suffix}.dat", args.kde_grid_points, args.kde_bandwidth
+        )
+        dcom_x, dcom_y, bw_dcom = write_kde_data(
+            dcom_cut, output_dir / f"kde_dcom_classical_{suffix}.dat", args.kde_grid_points, args.kde_bandwidth
+        )
+
+        rab_mask_2d = (rab_s >= args.rab_plot_min) & (rab_s <= args.rab_plot_max)
+        rab_2d = rab_s[rab_mask_2d]
+        spol_for_rab_2d = spol_s[rab_mask_2d]
+        if rab_2d.size == 0 or spol_for_rab_2d.size == 0:
+            raise RuntimeError(
+                f"No {suffix} data left for E_spol vs R_AB after R_AB plotting window "
+                f"[{args.rab_plot_min}, {args.rab_plot_max}] Angstrom."
+            )
+
+        rab_cut = rab_s[dcom_mask]
+        spol_cut = spol_s[dcom_mask]
+        if rab_cut.size == 0 or dcom_cut.size == 0 or spol_cut.size == 0:
+            raise RuntimeError(
+                f"No {suffix} data left after applying d_com plotting window "
+                f"[{args.dcom_plot_min}, {args.dcom_plot_max}] Angstrom."
+            )
+        rab_dcom_mask = (rab_cut >= args.rab_plot_min) & (rab_cut <= args.rab_plot_max)
+        rab_cut_rabwin = rab_cut[rab_dcom_mask]
+        dcom_cut_rabwin = dcom_cut[rab_dcom_mask]
+        if rab_cut_rabwin.size == 0 or dcom_cut_rabwin.size == 0:
+            raise RuntimeError(
+                f"No {suffix} data left for d_com vs R_AB after combined d_com and R_AB windows."
+            )
+
+        write_histogram2d_data(
+            rab_2d,
+            spol_for_rab_2d,
+            args.bins_2d,
+            output_dir / f"hist2d_espol_vs_rab_{suffix}.dat",
+            f"R_AB_{suffix}",
+            f"E_spol_classical_{suffix}",
+        )
+        write_histogram2d_data(
+            rab_cut_rabwin,
+            dcom_cut_rabwin,
+            args.bins_2d,
+            output_dir / f"hist2d_dcom_vs_rab_{suffix}.dat",
+            f"R_AB_{suffix}",
+            f"d_com_classical_{suffix}",
+        )
+        write_histogram2d_data(
+            spol_cut,
+            dcom_cut,
+            args.bins_2d,
+            output_dir / f"hist2d_dcom_vs_espol_{suffix}.dat",
+            f"E_spol_classical_{suffix}",
+            f"d_com_classical_{suffix}",
+        )
+        erab_xg, erab_yg, erab_den, bw2d_erab_x, bw2d_erab_y = write_kde2d_data(
+            rab_2d,
+            spol_for_rab_2d,
+            output_dir / f"kde2d_espol_vs_rab_{suffix}.dat",
+            args.kde_grid_points_2d,
+            args.kde_bandwidth,
+        )
+        drab_xg, drab_yg, drab_den, bw2d_drab_x, bw2d_drab_y = write_kde2d_data(
+            rab_cut_rabwin,
+            dcom_cut_rabwin,
+            output_dir / f"kde2d_dcom_vs_rab_{suffix}.dat",
+            args.kde_grid_points_2d,
+            args.kde_bandwidth,
+        )
+        desp_xg, desp_yg, desp_den, bw2d_desp_x, bw2d_desp_y = write_kde2d_data(
+            spol_cut,
+            dcom_cut,
+            output_dir / f"kde2d_dcom_vs_espol_{suffix}.dat",
+            args.kde_grid_points_2d,
+            args.kde_bandwidth,
+        )
+
+        if not args.no_plots:
+            maybe_plot_histograms(
+                output_dir,
+                rab_cut_1d,
+                spol_s,
+                dcom_cut,
+                args.bins,
+                rab_kde=(rab_x, rab_y),
+                spol_kde=(spol_x, spol_y),
+                dcom_kde=(dcom_x, dcom_y),
+            )
+            (output_dir / "hist_rab.png").rename(output_dir / f"hist_rab_{suffix}.png")
+            (output_dir / "hist_espol_classical.png").rename(output_dir / f"hist_espol_classical_{suffix}.png")
+            (output_dir / "hist_dcom_classical.png").rename(output_dir / f"hist_dcom_classical_{suffix}.png")
+
+            maybe_plot_2d_hist_and_kde(
+                output_dir=output_dir,
+                x=rab_2d,
+                y=spol_for_rab_2d,
+                bins_2d=args.bins_2d,
+                x_grid=erab_xg,
+                y_grid=erab_yg,
+                kde_density=erab_den,
+                x_label=f"R_AB_{suffix}",
+                y_label=f"E_spol_classical_{suffix}",
+                title=f"2D Histogram + KDE Contours ({suffix}): E_spol vs R_AB",
+                out_name=f"hist2d_espol_vs_rab_{suffix}.png",
+            )
+            maybe_plot_2d_hist_and_kde(
+                output_dir=output_dir,
+                x=rab_cut_rabwin,
+                y=dcom_cut_rabwin,
+                bins_2d=args.bins_2d,
+                x_grid=drab_xg,
+                y_grid=drab_yg,
+                kde_density=drab_den,
+                x_label=f"R_AB_{suffix}",
+                y_label=f"d_com_classical_{suffix}",
+                title=f"2D Histogram + KDE Contours ({suffix}): d_com vs R_AB",
+                out_name=f"hist2d_dcom_vs_rab_{suffix}.png",
+            )
+            maybe_plot_2d_hist_and_kde(
+                output_dir=output_dir,
+                x=spol_cut,
+                y=dcom_cut,
+                bins_2d=args.bins_2d,
+                x_grid=desp_xg,
+                y_grid=desp_yg,
+                kde_density=desp_den,
+                x_label=f"E_spol_classical_{suffix}",
+                y_label=f"d_com_classical_{suffix}",
+                title=f"2D Histogram + KDE Contours ({suffix}): d_com vs E_spol",
+                out_name=f"hist2d_dcom_vs_espol_{suffix}.png",
+            )
+
+        write_summary(
+            out_path=output_dir / f"summary_{suffix}.txt",
+            stats=stats,
+            batch_dirs=batch_dirs,
+            bins=args.bins,
+            n_rab=rab_s.size,
+            n_spol=spol_s.size,
+            n_dcom=dcom_s.size,
+            bw_rab=bw_rab,
+            bw_spol=bw_spol,
+            bw_dcom=bw_dcom,
+            bw2d_erab_x=bw2d_erab_x,
+            bw2d_erab_y=bw2d_erab_y,
+            bw2d_drab_x=bw2d_drab_x,
+            bw2d_drab_y=bw2d_drab_y,
+            bw2d_desp_x=bw2d_desp_x,
+            bw2d_desp_y=bw2d_desp_y,
+            n2d_dcom_vs_rab=rab_cut_rabwin.size,
+            n2d_dcom_vs_espol=spol_cut.size,
+            n1d_rab=rab_cut_1d.size,
+            n2d_espol_vs_rab=rab_2d.size,
+            n1d_dcom=dcom_cut.size,
+            rab_plot_min=args.rab_plot_min,
+            rab_plot_max=args.rab_plot_max,
+            dcom_plot_min=args.dcom_plot_min,
+            dcom_plot_max=args.dcom_plot_max,
+            dataset_label=suffix,
+        )
+
+    print("Raw + weighted classical aggregation completed.")
     print(f"Output directory: {output_dir}")
     print(f"Batches used: {len(batch_dirs)}")
     print(f"Completed runs used: {runs_used}")
-    print(f"R_AB values: {rab.size}")
-    print(f"E_spol_classical values: {spol.size}")
-    print(f"d_com_classical values: {dcom.size}")
-    print(f"KDE bandwidths: R_AB={bw_rab:.6g}, E_spol={bw_spol:.6g}, d_com={bw_dcom:.6g}")
+    print(f"R_AB values (raw): {rab.size}")
+    print(f"E_spol_classical values (raw): {spol.size}")
+    print(f"d_com_classical values (raw): {dcom.size}")
+    print(f"R_AB values (weighted): {rab_w.size}")
+    print(f"E_spol_classical values (weighted): {spol_w.size}")
+    print(f"d_com_classical values (weighted): {dcom_w.size}")
     print(
-        "2D KDE bandwidths: "
-        f"(R_AB,E_spol)=({bw2d_erab_x:.6g},{bw2d_erab_y:.6g}) "
-        f"(R_AB,d_com)=({bw2d_drab_x:.6g},{bw2d_drab_y:.6g}) "
-        f"(E_spol,d_com)=({bw2d_desp_x:.6g},{bw2d_desp_y:.6g})"
+        "R_AB plotting window applied to R_AB-related outputs (both datasets): "
+        f"{args.rab_plot_min:.6g} <= R_AB <= {args.rab_plot_max:.6g} Angstrom"
     )
-    print(f"2D d_com cutoff applied to d_com maps: d_com <= {args.dcom_max_2d:.6g} Angstrom")
+    print(
+        "d_com plotting window applied to d_com-related outputs (both datasets): "
+        f"{args.dcom_plot_min:.6g} <= d_com <= {args.dcom_plot_max:.6g} Angstrom"
+    )
 
 
 if __name__ == "__main__":
