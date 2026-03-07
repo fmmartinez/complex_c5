@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import time
@@ -183,7 +184,7 @@ def resolve_batch_outdir(root_outdir: Path, run_label: Optional[str], append_to:
 def discover_next_attempt_id(outdir: Path) -> int:
     pat = re.compile(r"^attempt_(\d{6,})$")
     max_id = 0
-    for folder in ("attempts", "completed", "early_stop", "error"):
+    for folder in ("attempts", "completed", "completed_evaporated", "early_stop", "error"):
         d = outdir / folder
         if not d.exists():
             continue
@@ -214,6 +215,41 @@ def extract_int_flag(args: List[str], flag: str, default: int) -> int:
             value = int(tok.split("=", 1)[1])
         i += 1
     return value
+
+
+def extract_path_flag(args: List[str], flag: str, default: str) -> Path:
+    value = default
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == flag:
+            if i + 1 < len(args):
+                value = args[i + 1]
+                i += 2
+                continue
+            break
+        if tok.startswith(flag + "="):
+            value = tok.split("=", 1)[1]
+        i += 1
+    p = Path(value)
+    if not p.is_absolute():
+        p = (Path.cwd() / p).resolve()
+    return p
+
+
+def backup_input_files_to_batch(outdir: Path, restart_input: Path, diabatic_json: Path, append_mode: bool) -> None:
+    backups = [
+        (restart_input, outdir / "restart_snapshot.json"),
+        (diabatic_json, outdir / "diabatic_matrices.json"),
+    ]
+    for src, dst in backups:
+        if not src.exists():
+            raise FileNotFoundError(f"FBTS input file not found for batch backup: {src}")
+        if dst.exists():
+            if append_mode:
+                continue
+            raise FileExistsError(f"Refusing to overwrite existing batch backup file: {dst}")
+        shutil.copy2(src, dst)
 
 
 def parse_last_step(energy_log: Path) -> Optional[int]:
@@ -400,6 +436,9 @@ def main() -> None:
         raise FileNotFoundError(f"run_fbts script not found: {run_fbts_script}")
 
     requested_steps = extract_int_flag(args.fbts_args, "--steps", DEFAULT_STEPS)
+    restart_input = extract_path_flag(args.fbts_args, "--restart-input", "restart_snapshot.json")
+    diabatic_json = extract_path_flag(args.fbts_args, "--diabatic-json", "diabatic_matrices.json")
+    backup_input_files_to_batch(outdir, restart_input, diabatic_json, append_mode=append_mode)
     max_attempts = args.max_attempts
     if args.policy == "require-complete" and max_attempts is None:
         max_attempts = 10 * args.n_traj
@@ -417,6 +456,8 @@ def main() -> None:
     print(f"Batch directory: {outdir}")
     print(f"Batch mode: {'append' if append_mode else 'new'}")
     print(f"Next attempt id: {next_attempt_id}")
+    print(f"Batch input backup: restart={outdir / 'restart_snapshot.json'}")
+    print(f"Batch input backup: diabatic={outdir / 'diabatic_matrices.json'}")
     print(f"Worker detection source: {workers_source}")
     if args.fbts_args:
         print("Forwarded FBTS args:", " ".join(args.fbts_args))
