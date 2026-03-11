@@ -111,6 +111,13 @@ class DiabaticSplineData:
 
 
 @dataclass
+class FixedDiabaticSlice:
+    r_ab_selected: float
+    h_dia: np.ndarray
+    lambda_grid: np.ndarray
+
+
+@dataclass
 class EnergyEval:
     k_classical: float
     v_classical: float
@@ -210,6 +217,26 @@ def parse_args() -> argparse.Namespace:
         "--traceless-diabatic",
         action="store_true",
         help="Use traceless transformed diabatic matrix as Hamiltonian base before adding coupling.",
+    )
+    parser.add_argument(
+        "--fixed-rab",
+        action="store_true",
+        help="Constrain A-B distance and use one fixed diabatic slice for the full run.",
+    )
+    parser.add_argument(
+        "--fixed-rab-value",
+        type=float,
+        default=2.70,
+        help="Target constrained A-B distance in Angstrom when --fixed-rab is enabled (default: 2.70).",
+    )
+    parser.add_argument(
+        "--fixed-rab-match-tol",
+        type=float,
+        default=0.005,
+        help=(
+            "Tolerance in Angstrom to select nearest tabulated diabatic slice around --fixed-rab-value "
+            "(default: 0.005)."
+        ),
     )
     parser.add_argument(
         "--force-mode",
@@ -656,6 +683,22 @@ def build_diabatic_spline_data(model: DiabaticModel) -> DiabaticSplineData:
     )
 
 
+def select_fixed_diabatic_slice(model: DiabaticModel, target_r_ab: float, match_tol: float) -> FixedDiabaticSlice:
+    r_vals = np.asarray(model.r_values, dtype=float)
+    idx = int(np.argmin(np.abs(r_vals - target_r_ab)))
+    r_sel = float(r_vals[idx])
+    if abs(r_sel - target_r_ab) > match_tol:
+        raise ValueError(
+            f"No tabulated diabatic R_AB within ±{match_tol:.6f} Angstrom of target {target_r_ab:.6f}. "
+            f"Closest is {r_sel:.6f}."
+        )
+    point = model.points[idx]
+    h = np.asarray(point.h_diabatic, dtype=float)
+    lam = np.asarray(point.diabatic_states_grid, dtype=float)
+    h = 0.5 * (h + h.T)
+    return FixedDiabaticSlice(r_ab_selected=r_sel, h_dia=h, lambda_grid=lam)
+
+
 def interpolate_diabatic_at_r_ab(spline: DiabaticSplineData, r_ab: float) -> Tuple[np.ndarray, np.ndarray, bool]:
     h_interp, clamped_h = _spline_eval_clamped(spline.r_values, spline.h_values, spline.h_y2, r_ab)
     lam_interp, clamped_l = _spline_eval_clamped(spline.r_values, spline.lambda_values, spline.lambda_y2, r_ab)
@@ -811,18 +854,26 @@ def analytic_quantum_forces_kcal_mol_ang(
     q_bwd: np.ndarray,
     use_traceless: bool,
     use_numba: bool,
+    fixed_slice: FixedDiabaticSlice | None = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     n_sites = len(sites)
     n_states = p_fwd.shape[0]
     v_grid, grad_v, r_ab, u = build_v_coupling_grid_and_gradients(
         sites, n_solvent_molecules, spline_data.r_ah_grid, use_numba=use_numba
     )
-    h_dia, dh_dr, lambda_grid, dlambda_dr, _ = interpolate_diabatic_with_derivatives_at_r_ab(spline_data, r_ab)
+    if fixed_slice is None:
+        h_dia, dh_dr, lambda_grid, dlambda_dr, _ = interpolate_diabatic_with_derivatives_at_r_ab(spline_data, r_ab)
+        d_hbase_dr = dh_dr
+    else:
+        h_dia = fixed_slice.h_dia
+        lambda_grid = fixed_slice.lambda_grid
+        dh_dr = np.zeros_like(h_dia)
+        dlambda_dr = np.zeros_like(lambda_grid)
+        d_hbase_dr = np.zeros_like(h_dia)
     h_base = make_traceless(h_dia) if use_traceless else h_dia
     v_mat = coupling_matrix_kcal_mol(lambda_grid, v_grid, spline_data.r_ah_weights)
     h_eff = h_base + v_mat
 
-    d_hbase_dr = dh_dr
     if use_traceless:
         d_hbase_dr = d_hbase_dr - (float(np.trace(d_hbase_dr)) / n_states) * np.eye(n_states, dtype=float)
 
@@ -995,6 +1046,57 @@ def enforce_solvent_velocity_constraints(sites: List[Site], pairs: List[Tuple[in
         for k in range(3):
             si.velocity_ang_fs[k] += (mj / mt) * radial_rel * unit[k]
             sj.velocity_ang_fs[k] -= (mi / mt) * radial_rel * unit[k]
+
+
+def enforce_ab_distance_constraint(sites: List[Site], target_r_ab: float) -> None:
+    idx_a, idx_b = _find_indices_ab(sites)
+    sa = sites[idx_a]
+    sb = sites[idx_b]
+    rab = [
+        sb.position_angstrom[0] - sa.position_angstrom[0],
+        sb.position_angstrom[1] - sa.position_angstrom[1],
+        sb.position_angstrom[2] - sa.position_angstrom[2],
+    ]
+    r = norm3(rab)
+    if r < 1e-12:
+        return
+    unit = [rab[0] / r, rab[1] / r, rab[2] / r]
+    delta = r - target_r_ab
+    ma = sa.mass_amu
+    mb = sb.mass_amu
+    mt = ma + mb
+    corr_a = (mb / mt) * delta
+    corr_b = -(ma / mt) * delta
+    for k in range(3):
+        sa.position_angstrom[k] += corr_a * unit[k]
+        sb.position_angstrom[k] += corr_b * unit[k]
+
+
+def enforce_ab_velocity_constraint(sites: List[Site]) -> None:
+    idx_a, idx_b = _find_indices_ab(sites)
+    sa = sites[idx_a]
+    sb = sites[idx_b]
+    rab = [
+        sb.position_angstrom[0] - sa.position_angstrom[0],
+        sb.position_angstrom[1] - sa.position_angstrom[1],
+        sb.position_angstrom[2] - sa.position_angstrom[2],
+    ]
+    r = norm3(rab)
+    if r < 1e-12:
+        return
+    unit = [rab[0] / r, rab[1] / r, rab[2] / r]
+    vrel = [
+        sb.velocity_ang_fs[0] - sa.velocity_ang_fs[0],
+        sb.velocity_ang_fs[1] - sa.velocity_ang_fs[1],
+        sb.velocity_ang_fs[2] - sa.velocity_ang_fs[2],
+    ]
+    radial_rel = vrel[0] * unit[0] + vrel[1] * unit[1] + vrel[2] * unit[2]
+    ma = sa.mass_amu
+    mb = sb.mass_amu
+    mt = ma + mb
+    for k in range(3):
+        sa.velocity_ang_fs[k] += (mb / mt) * radial_rel * unit[k]
+        sb.velocity_ang_fs[k] -= (ma / mt) * radial_rel * unit[k]
 
 
 def append_xyz_frame(path: Path, sites: List[Site], comment: str) -> None:
@@ -1257,11 +1359,17 @@ def evaluate_hamiltonian(
     q_bwd: np.ndarray,
     use_traceless: bool,
     use_numba: bool,
+    fixed_slice: FixedDiabaticSlice | None = None,
 ) -> EnergyEval:
     v_coupling_grid, r_ab = build_v_coupling_grid_kcal_mol(
         sites, n_solvent_molecules, spline_data.r_ah_grid, use_numba=use_numba
     )
-    h_dia, lambda_grid, was_clamped = interpolate_diabatic_at_r_ab(spline_data, r_ab)
+    if fixed_slice is None:
+        h_dia, lambda_grid, was_clamped = interpolate_diabatic_at_r_ab(spline_data, r_ab)
+    else:
+        h_dia = fixed_slice.h_dia
+        lambda_grid = fixed_slice.lambda_grid
+        was_clamped = False
     h_base = make_traceless(h_dia) if use_traceless else h_dia
     v_coupling = coupling_matrix_kcal_mol(lambda_grid, v_coupling_grid, spline_data.r_ah_weights)
     h_eff = h_base + v_coupling
@@ -1323,6 +1431,7 @@ def compute_force_components(
     delta_ang: float,
     force_mode: str,
     use_numba: bool,
+    fixed_slice: FixedDiabaticSlice | None = None,
 ) -> ForceComponents:
     def eval_obj(local_sites: List[Site]) -> EnergyEval:
         return evaluate_hamiltonian(
@@ -1335,6 +1444,7 @@ def compute_force_components(
             q_bwd,
             use_traceless,
             use_numba,
+            fixed_slice,
         )
 
     if force_mode == "fd":
@@ -1357,6 +1467,7 @@ def compute_force_components(
             q_bwd,
             use_traceless,
             use_numba,
+            fixed_slice,
         )
     else:
         raise ValueError(f"Unknown force mode: {force_mode}")
@@ -1472,6 +1583,7 @@ def run_frozen_rab_scan(
     q_bwd: np.ndarray,
     use_traceless: bool,
     use_numba: bool,
+    fixed_slice: FixedDiabaticSlice | None,
     rmin: float,
     rmax: float,
     rstep: float,
@@ -1503,7 +1615,7 @@ def run_frozen_rab_scan(
         s[idx_b].position_angstrom[2] = float(ra[2] + rab_target * u0[2])
 
         ev = evaluate_hamiltonian(
-            s, n_solvent_molecules, spline_data, p_fwd, q_fwd, p_bwd, q_bwd, use_traceless, use_numba
+            s, n_solvent_molecules, spline_data, p_fwd, q_fwd, p_bwd, q_bwd, use_traceless, use_numba, fixed_slice
         )
         with out_path.open("a", encoding="utf-8") as f:
             f.write(
@@ -1538,6 +1650,10 @@ def main() -> None:
         raise ValueError("--write-frequency must be > 0.")
     if args.log_stride is not None and args.log_stride <= 0:
         raise ValueError("--log-stride must be > 0 when provided.")
+    if args.fixed_rab_match_tol <= 0.0:
+        raise ValueError("--fixed-rab-match-tol must be > 0.")
+    if args.fixed_rab and args.fixed_rab_value <= 0.0:
+        raise ValueError("--fixed-rab-value must be > 0 when --fixed-rab is enabled.")
     log_stride = args.log_stride if args.log_stride is not None else args.write_frequency
     write_matrix_logs = True
     write_force_logs = args.run_mode == "debug"
@@ -1546,6 +1662,11 @@ def main() -> None:
     model = load_diabatic_model(args.diabatic_json)
     n_grid = infer_diabatic_grid_size(model)
     spline_data = build_diabatic_spline_data(model)
+    fixed_slice: FixedDiabaticSlice | None = None
+    if args.fixed_rab:
+        fixed_slice = select_fixed_diabatic_slice(model, args.fixed_rab_value, args.fixed_rab_match_tol)
+        enforce_ab_distance_constraint(sites, args.fixed_rab_value)
+        enforce_ab_velocity_constraint(sites)
 
     # Dimensionless coherent variables sampled from N(0, 1).
     coherent_sigma = 1.0
@@ -1584,6 +1705,7 @@ def main() -> None:
             q_bwd=q_bwd,
             use_traceless=args.traceless_diabatic,
             use_numba=use_numba,
+            fixed_slice=fixed_slice,
             rmin=args.scan_rab_min,
             rmax=args.scan_rab_max,
             rstep=args.scan_rab_step,
@@ -1592,7 +1714,16 @@ def main() -> None:
         )
 
     eval_res = evaluate_hamiltonian(
-        sites, n_solvent_molecules, spline_data, p_fwd, q_fwd, p_bwd, q_bwd, args.traceless_diabatic, use_numba
+        sites,
+        n_solvent_molecules,
+        spline_data,
+        p_fwd,
+        q_fwd,
+        p_bwd,
+        q_bwd,
+        args.traceless_diabatic,
+        use_numba,
+        fixed_slice,
     )
     force_res = compute_force_components(
         sites=sites,
@@ -1606,6 +1737,7 @@ def main() -> None:
         delta_ang=args.fd_step_ang,
         force_mode=args.force_mode,
         use_numba=use_numba,
+        fixed_slice=fixed_slice,
     )
 
     if args.force_check:
@@ -1621,6 +1753,7 @@ def main() -> None:
             delta_ang=args.fd_step_ang,
             force_mode="fd",
             use_numba=use_numba,
+            fixed_slice=fixed_slice,
         )
         an_ref = compute_force_components(
             sites=sites,
@@ -1634,6 +1767,7 @@ def main() -> None:
             delta_ang=args.fd_step_ang,
             force_mode="analytic",
             use_numba=use_numba,
+            fixed_slice=fixed_slice,
         )
 
         rms_total, max_total = rms_and_max_abs_diff(an_ref.total, fd_ref.total)
@@ -1728,7 +1862,16 @@ def main() -> None:
 
     for step in range(args.steps + 1):
         eval_res = evaluate_hamiltonian(
-            sites, n_solvent_molecules, spline_data, p_fwd, q_fwd, p_bwd, q_bwd, args.traceless_diabatic, use_numba
+            sites,
+            n_solvent_molecules,
+            spline_data,
+            p_fwd,
+            q_fwd,
+            p_bwd,
+            q_bwd,
+            args.traceless_diabatic,
+            use_numba,
+            fixed_slice,
         )
         force_res = compute_force_components(
             sites=sites,
@@ -1742,6 +1885,7 @@ def main() -> None:
             delta_ang=args.fd_step_ang,
             force_mode=args.force_mode,
             use_numba=use_numba,
+            fixed_slice=fixed_slice,
         )
 
         do_log_write = (step % log_stride) == 0
@@ -1859,10 +2003,21 @@ def main() -> None:
             site.position_angstrom[1] += dt_fs * site.velocity_ang_fs[1]
             site.position_angstrom[2] += dt_fs * site.velocity_ang_fs[2]
         enforce_solvent_bond_constraints(sites, pair_idx, args.bond_distance)
+        if args.fixed_rab:
+            enforce_ab_distance_constraint(sites, args.fixed_rab_value)
 
         # Evaluate at t+dt geometry (with p at half-step), then drift q.
         eval_mid = evaluate_hamiltonian(
-            sites, n_solvent_molecules, spline_data, p_fwd, q_fwd, p_bwd, q_bwd, args.traceless_diabatic, use_numba
+            sites,
+            n_solvent_molecules,
+            spline_data,
+            p_fwd,
+            q_fwd,
+            p_bwd,
+            q_bwd,
+            args.traceless_diabatic,
+            use_numba,
+            fixed_slice,
         )
         q_fwd = q_fwd + pq_fac * (eval_mid.h_eff @ p_fwd)
         q_bwd = q_bwd + pq_fac * (eval_mid.h_eff @ p_bwd)
@@ -1884,6 +2039,7 @@ def main() -> None:
             delta_ang=args.fd_step_ang,
             force_mode=args.force_mode,
             use_numba=use_numba,
+            fixed_slice=fixed_slice,
         )
         for i, site in enumerate(sites):
             inv_m = 1.0 / site.mass_amu
@@ -1891,6 +2047,8 @@ def main() -> None:
             site.velocity_ang_fs[1] += 0.5 * dt_fs * force_new.total[i, 1] * KCAL_MOL_ANG_TO_AMU_ANG_FS2 * inv_m
             site.velocity_ang_fs[2] += 0.5 * dt_fs * force_new.total[i, 2] * KCAL_MOL_ANG_TO_AMU_ANG_FS2 * inv_m
         enforce_solvent_velocity_constraints(sites, pair_idx)
+        if args.fixed_rab:
+            enforce_ab_velocity_constraint(sites)
         if args.remove_com_momentum:
             remove_net_linear_momentum(sites)
 
@@ -1921,6 +2079,15 @@ def main() -> None:
     print(f"Coherent sampling seed: {coherent_seed_used}")
     print(f"Initial diabatic state (1-based): {init_state_1based}")
     print(f"Observable prefactor weight: {obs_weight.real:.10f}{obs_weight.imag:+.10f}j")
+    if args.fixed_rab:
+        assert fixed_slice is not None
+        print(
+            f"Fixed R_AB mode: enabled (target={args.fixed_rab_value:.6f} Angstrom, "
+            f"selected_tabulated={fixed_slice.r_ab_selected:.6f} Angstrom, "
+            f"match_tol={args.fixed_rab_match_tol:.6f})"
+        )
+    else:
+        print("Fixed R_AB mode: disabled")
     print(f"Numba acceleration: {'enabled' if use_numba else 'disabled'}")
     print(f"Run mode: {args.run_mode}")
     print(f"Force mode: {args.force_mode}")
